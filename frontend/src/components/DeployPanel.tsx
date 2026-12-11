@@ -1,12 +1,14 @@
 import { useState, type ChangeEvent, type FormEvent } from "react";
-import type { DeployedApp, DeployResponse } from "../types";
+import type { AuthSession, DeployedApp, DeployResponse } from "../types";
 
 interface DeployPanelProps {
   apps: DeployedApp[];
   token: string;
+  authSession: AuthSession | null;
   deployEnabled: boolean;
   onOpenToken: () => void;
-  onTokenConsumed: () => void;
+  onAuthRefresh: () => void;
+  onOpenProject: (projectName: string) => void;
   onRefresh: () => void;
   onInspectLogs: (serviceName: string) => void;
 }
@@ -26,12 +28,19 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 export function DeployPanel({
   apps,
   token,
+  authSession,
   deployEnabled,
   onOpenToken,
-  onTokenConsumed,
+  onAuthRefresh,
+  onOpenProject,
   onRefresh,
   onInspectLogs,
 }: DeployPanelProps) {
+  const isRoot = authSession?.role === "root";
+  const boundProject = authSession?.role === "deploy" ? authSession.bound_project : null;
+  const deployBlockedByScope = Boolean(
+    authSession?.role === "deploy" && (boundProject || !authSession.can_deploy_now)
+  );
   const [name, setName] = useState("");
   const [source, setSource] = useState<"github" | "upload">("github");
   const [repoUrl, setRepoUrl] = useState("");
@@ -130,9 +139,7 @@ export function DeployPanel({
       const data = (await res.json()) as DeployResponse;
       setResult(data);
       if (data.ok) {
-        if (data.token_consumed) {
-          onTokenConsumed();
-        }
+        onAuthRefresh();
         onRefresh();
       }
     } catch (err) {
@@ -162,6 +169,7 @@ export function DeployPanel({
         setResult({ ok: false, error: data.error || `HTTP ${res.status}` });
       } else {
         setResult({ ok: true, logs: [`Deleted app '${appName}' from Ratel Cell.`] });
+        onAuthRefresh();
         onRefresh();
       }
     } catch (err) {
@@ -204,13 +212,45 @@ export function DeployPanel({
               <strong>Monitor Token required:</strong>{" "}
               {!deployEnabled
                 ? "MONITOR_TOKEN is not set on Ratel Cell."
-                : "Enter your Root Token or a 1x Deploy Token to deploy."}
+                : "Enter your Root Token or a Scoped Deploy Token to deploy."}
             </div>
             {deployEnabled && (
               <button type="button" className="btn btn-primary btn-sm" onClick={onOpenToken}>
                 Enter Token
               </button>
             )}
+          </div>
+        )}
+
+        {token && deployBlockedByScope && (
+          <div className="nd-notice-warn">
+            <div>
+              {boundProject ? (
+                <>
+                  <strong>Deploy Authority Locked:</strong> This token is already bound to{" "}
+                  <code className="mono">{boundProject}</code>. Delete{" "}
+                  <code className="mono">{boundProject}</code> first to free this token, or switch to a new token issued by the Root Admin.
+                </>
+              ) : (
+                <>
+                  <strong>Deploy Permission Disabled:</strong> Root Admin has disabled new deploys for this token.
+                </>
+              )}
+            </div>
+            <div className="row-btns">
+              {boundProject && (
+                <button
+                  type="button"
+                  className="btn btn-live btn-sm"
+                  onClick={() => onOpenProject(boundProject)}
+                >
+                  Manage {boundProject}
+                </button>
+              )}
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenToken}>
+                Switch Token
+              </button>
+            </div>
           </div>
         )}
 
@@ -478,7 +518,7 @@ export function DeployPanel({
             <button
               type="submit"
               className="btn btn-live"
-              disabled={busy || !deployEnabled || !token}
+              disabled={busy || !deployEnabled || !token || deployBlockedByScope}
             >
               {busy ? "Deploying & Detecting Stack..." : "Deploy Project"}
             </button>
@@ -593,7 +633,9 @@ export function DeployPanel({
                       Logs
                     </button>
                   )}
-                  {!app.protected && (
+                  {!app.protected &&
+                    (isRoot ||
+                      (boundProject === app.name && authSession?.permissions?.can_delete_project)) && (
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"

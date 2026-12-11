@@ -671,4 +671,175 @@ describe("universal buildpack diagnostics & healthCheck", () => {
       fs.rmSync(tmpTokens, { force: true });
     }
   });
+
+  it("enforces full scoped token lifecycle, per-token permissions, anti-takeover, and auto-release on delete", async () => {
+    const tmpApps = fs.mkdtempSync(path.join(os.tmpdir(), "rbac-apps-"));
+    const tmpTokens = path.join(os.tmpdir(), `rbac-tok-${Date.now()}.json`);
+    const prevAppsDir = process.env.APPS_DIR;
+    process.env.APPS_DIR = tmpApps;
+    process.env.MONITOR_TOKEN = "root-master-rbac";
+
+    // Pre-existing app owned by Root/other user
+    fs.mkdirSync(path.join(tmpApps, "other-app"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpApps, "other-app", ".ratel-deploy.json"),
+      JSON.stringify({ name: "other-app", stack: "node-backend", port: 4130, status: "ready", source: "github" })
+    );
+    fs.writeFileSync(path.join(tmpApps, "other-app", ".env"), "SECRET=root_only\n");
+
+    const base = await startTestServer({
+      tokenFile: tmpTokens,
+      executeDeploy: (b) => {
+        const dir = path.join(tmpApps, b.name);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, ".ratel-deploy.json"),
+          JSON.stringify({ name: b.name, stack: "node-backend", port: 4131, status: "ready", source: "github" })
+        );
+        fs.writeFileSync(path.join(dir, ".env"), "APP_SECRET=scoped_ok\n");
+        return { ok: true, app: { name: b.name } };
+      },
+      redeployApp: (name) => ({ ok: true, app: { name } }),
+      runAppAction: (name, action) => ({ ok: true, service: name, action }),
+      exposeExistingApp: (name) => ({ ok: true, public_url: `https://${name}.trycloudflare.com` }),
+      deleteDeployedApp: (name) => {
+        fs.rmSync(path.join(tmpApps, name), { recursive: true, force: true });
+        return { ok: true, deleted: name };
+      },
+    });
+
+    try {
+      // 1. Root creates a scoped token via Web API
+      const createRes = await fetch(`${base}/api/tokens`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer root-master-rbac" },
+        body: JSON.stringify({ label: "Client A", autoGenerate: true }),
+      });
+      assert.equal(createRes.status, 201);
+      const created = await createRes.json();
+      assert.equal(created.ok, true);
+      const userTok = created.entry.token;
+      const tokId = created.entry.id;
+      assert.equal(created.entry.status, "available");
+
+      // 2. Non-root token CANNOT access /api/tokens
+      const listByUser = await fetch(`${base}/api/tokens`, {
+        headers: { Authorization: `Bearer ${userTok}` },
+      });
+      assert.equal(listByUser.status, 403);
+
+      // 3. Unbound user token CANNOT overwrite existing other-app (anti-takeover!)
+      const hijack = await fetch(`${base}/api/deploy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ name: "other-app" }),
+      });
+      assert.equal(hijack.status, 403);
+
+      // 4. Unbound user token deploys its own new project 'client-app-1'
+      const dep1 = await fetch(`${base}/api/deploy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ name: "client-app-1" }),
+      });
+      assert.equal(dep1.status, 200);
+      const dep1Json = await dep1.json();
+      assert.equal(dep1Json.token_bound_project, "client-app-1");
+
+      // 5. Deploy authority for another project is now REVOKED while client-app-1 exists
+      const dep2Blocked = await fetch(`${base}/api/deploy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ name: "client-app-2" }),
+      });
+      assert.equal(dep2Blocked.status, 403);
+
+      // 6. Bound token CAN configure, view .env, redeploy, restart, expose ONLY client-app-1
+      const ownDetail = await (
+        await fetch(`${base}/api/apps/client-app-1`, { headers: { Authorization: `Bearer ${userTok}` } })
+      ).json();
+      assert.match(ownDetail.project.env_text, /scoped_ok/);
+
+      const ownCfg = await fetch(`${base}/api/apps/client-app-1/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ description: "My own app" }),
+      });
+      assert.equal(ownCfg.status, 200);
+
+      const ownAct = await fetch(`${base}/api/apps/client-app-1/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ action: "restart" }),
+      });
+      assert.equal(ownAct.status, 200);
+
+      // 7. Bound token CANNOT touch other-app (.env hidden, config/action/expose/delete all 403)
+      const otherDetail = await (
+        await fetch(`${base}/api/apps/other-app`, { headers: { Authorization: `Bearer ${userTok}` } })
+      ).json();
+      assert.equal(otherDetail.project.env_text, null);
+
+      const otherCfg = await fetch(`${base}/api/apps/other-app/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ description: "hacked" }),
+      });
+      assert.equal(otherCfg.status, 403);
+
+      const otherDel = await fetch(`${base}/api/deploy/apps/other-app`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${userTok}` },
+      });
+      assert.equal(otherDel.status, 403);
+
+      // 8. Root toggles can_edit_config=false -> scoped token immediately blocked from editing own config
+      const updPerm = await fetch(`${base}/api/tokens/${tokId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer root-master-rbac" },
+        body: JSON.stringify({ permissions: { can_edit_config: false } }),
+      });
+      assert.equal(updPerm.status, 200);
+
+      const blockedCfg = await fetch(`${base}/api/apps/client-app-1/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ description: "blocked now" }),
+      });
+      assert.equal(blockedCfg.status, 403);
+
+      // 9. Scoped token deletes client-app-1 -> token is AUTO-RELEASED and can deploy client-app-2!
+      const delOwn = await fetch(`${base}/api/deploy/apps/client-app-1`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${userTok}` },
+      });
+      assert.equal(delOwn.status, 200);
+      const delJson = await delOwn.json();
+      assert.equal(delJson.tokens_released, 1);
+
+      const dep2NowOk = await fetch(`${base}/api/deploy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ name: "client-app-2" }),
+      });
+      assert.equal(dep2NowOk.status, 200);
+
+      // 10. Root revokes token -> immediately rejected on /api/auth/check
+      await fetch(`${base}/api/tokens/${tokId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer root-master-rbac" },
+        body: JSON.stringify({ revoked: true }),
+      });
+      const checkRevoked = await fetch(`${base}/api/auth/check`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${userTok}` },
+      });
+      assert.equal(checkRevoked.status, 403);
+    } finally {
+      if (prevAppsDir === undefined) delete process.env.APPS_DIR;
+      else process.env.APPS_DIR = prevAppsDir;
+      fs.rmSync(tmpApps, { recursive: true, force: true });
+      fs.rmSync(tmpTokens, { force: true });
+    }
+  });
 });

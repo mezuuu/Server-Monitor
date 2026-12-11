@@ -1,5 +1,6 @@
 const http = require("http");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const {
   loadEnvFile,
@@ -21,7 +22,15 @@ const {
   deleteDeployedApp,
 } = require("./src/deployer");
 const { createGistSync } = require("./src/gistSync");
-const { verifyTokenRole, consumeDeployToken } = require("./src/tokens");
+const {
+  verifyTokenRole,
+  bindTokenToProject,
+  releaseTokenForProject,
+  listTokensForAdmin,
+  addDeployToken,
+  updateDeployToken,
+  deleteDeployToken,
+} = require("./src/tokens");
 
 loadEnvFile(path.join(__dirname, ".env"));
 
@@ -138,11 +147,87 @@ function createAppServer(deps = {}) {
     }
 
     if (method === "POST" && pathname === "/api/auth/check") {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "auth_check",
+        tokenFile,
+      });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { ok: false, error: authCheck.error });
       }
-      return sendJson(res, 200, { ok: true, role: authCheck.role });
+      return sendJson(res, 200, {
+        ok: true,
+        role: authCheck.role,
+        token_id: authCheck.tokenId || null,
+        label: authCheck.label || "",
+        status: authCheck.status || "active",
+        bound_project: authCheck.bound_project || null,
+        permissions: authCheck.permissions || null,
+        can_deploy_now: Boolean(authCheck.can_deploy_now),
+      });
+    }
+
+    // Root-only Token Management endpoints
+    if (method === "GET" && pathname === "/api/tokens") {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { ok: false, error: authCheck.error });
+      }
+      return sendJson(res, 200, { ok: true, ...listTokensForAdmin(tokenFile) });
+    }
+
+    if (method === "POST" && pathname === "/api/tokens") {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { ok: false, error: authCheck.error });
+      }
+      try {
+        const body = await readJsonBody(req);
+        const created = addDeployToken(body.token || "", {
+          tokenFile,
+          autoGenerate: Boolean(body.autoGenerate || !body.token),
+          label: body.label || "",
+          permissions: body.permissions,
+        });
+        if (!created.ok) {
+          return sendJson(res, 400, created);
+        }
+        return sendJson(res, 201, created);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+    }
+
+    const tokenIdMatch = pathname.match(/^\/api\/tokens\/([^/]+)$/);
+    if (method === "PUT" && tokenIdMatch) {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { ok: false, error: authCheck.error });
+      }
+      try {
+        const tokenId = decodeURIComponent(tokenIdMatch[1]);
+        const body = await readJsonBody(req);
+        const updated = updateDeployToken(tokenId, body, tokenFile);
+        if (!updated.ok) {
+          return sendJson(res, updated.status || 400, updated);
+        }
+        return sendJson(res, 200, updated);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+    }
+
+    if (method === "DELETE" && tokenIdMatch) {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { ok: false, error: authCheck.error });
+      }
+      const tokenId = decodeURIComponent(tokenIdMatch[1]);
+      const removed = deleteDeployToken(tokenId, tokenFile);
+      if (!removed.ok) {
+        return sendJson(res, removed.status || 404, removed);
+      }
+      return sendJson(res, 200, removed);
     }
 
     if (method === "GET" && pathname === "/api/deploy/apps") {
@@ -156,7 +241,12 @@ function createAppServer(deps = {}) {
     const appDetailMatch = pathname.match(/^\/api\/apps\/([^/]+)$/);
     if (method === "GET" && appDetailMatch) {
       const appName = decodeURIComponent(appDetailMatch[1]);
-      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "view_env",
+        targetApp: appName,
+        tokenFile,
+      });
       const overview = overviewFn();
       const result = appDetailFn(appName, overview.pm2 || [], overview.tunnels || [], authCheck.ok);
       if (!result.ok) {
@@ -177,12 +267,17 @@ function createAppServer(deps = {}) {
 
     const appConfigMatch = pathname.match(/^\/api\/apps\/([^/]+)\/config$/);
     if (method === "PUT" && appConfigMatch) {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      const appName = decodeURIComponent(appConfigMatch[1]);
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "edit_config",
+        targetApp: appName,
+        tokenFile,
+      });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
       try {
-        const appName = decodeURIComponent(appConfigMatch[1]);
         const body = await readJsonBody(req);
         const result = await updateAppConfigFn(appName, body);
         if (!result.ok) {
@@ -196,23 +291,23 @@ function createAppServer(deps = {}) {
 
     const appRedeployMatch = pathname.match(/^\/api\/apps\/([^/]+)\/redeploy$/);
     if (method === "POST" && appRedeployMatch) {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      const appName = decodeURIComponent(appRedeployMatch[1]);
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "redeploy",
+        targetApp: appName,
+        tokenFile,
+      });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
       try {
-        const appName = decodeURIComponent(appRedeployMatch[1]);
         const body = await readJsonBody(req);
         const result = await redeployAppFn(appName, body);
         if (!result.ok) {
           return sendJson(res, result.status || 400, result);
         }
-        if (authCheck.role === "deploy" && authCheck.tokenId) {
-          consumeDeployToken(authCheck.tokenId, appName, tokenFile);
-          result.token_consumed = true;
-        } else {
-          result.token_consumed = false;
-        }
+        result.token_consumed = false;
         return sendJson(res, 200, result);
       } catch (err) {
         return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
@@ -221,12 +316,17 @@ function createAppServer(deps = {}) {
 
     const appActionMatch = pathname.match(/^\/api\/apps\/([^/]+)\/action$/);
     if (method === "POST" && appActionMatch) {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      const appName = decodeURIComponent(appActionMatch[1]);
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "control_service",
+        targetApp: appName,
+        tokenFile,
+      });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
       try {
-        const appName = decodeURIComponent(appActionMatch[1]);
         const body = await readJsonBody(req);
         if (appName === "server-monitor" && body.action === "restart" && !deps.runAppAction) {
           sendJson(res, 202, { ok: true, service: appName, message: "Restarting server-monitor..." });
@@ -245,11 +345,16 @@ function createAppServer(deps = {}) {
 
     const appExposeMatch = pathname.match(/^\/api\/apps\/([^/]+)\/expose$/);
     if (method === "POST" && appExposeMatch) {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      const appName = decodeURIComponent(appExposeMatch[1]);
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "expose_tunnel",
+        targetApp: appName,
+        tokenFile,
+      });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
-      const appName = decodeURIComponent(appExposeMatch[1]);
       const result = exposeAppFn(appName);
       if (!result.ok) {
         return sendJson(res, result.status || 500, result);
@@ -258,19 +363,40 @@ function createAppServer(deps = {}) {
     }
 
     if (method === "POST" && pathname === "/api/deploy") {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "deploy",
+        tokenFile,
+      });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
       try {
         const body = await readJsonBody(req);
+        // Prevent non-root scoped tokens from overwriting an existing project owned by Root or another token
+        if (authCheck.role !== "root" && body?.name) {
+          const cleanName = String(body.name).trim().toLowerCase();
+          const appsDir = process.env.APPS_DIR || path.join(os.homedir(), "apps");
+          const targetDir = path.resolve(appsDir, cleanName);
+          if (
+            targetDir.startsWith(path.resolve(appsDir) + path.sep) &&
+            fs.existsSync(targetDir)
+          ) {
+            return sendJson(res, 403, {
+              ok: false,
+              error: `Project '${cleanName}' already exists. Only the Root admin can overwrite an existing project.`,
+            });
+          }
+        }
         const result = await deployFn(body);
         if (!result.ok) {
           return sendJson(res, result.status || 400, result);
         }
         if (authCheck.role === "deploy" && authCheck.tokenId) {
-          consumeDeployToken(authCheck.tokenId, result.app?.name || body.name, tokenFile);
+          const boundName = result.app?.name || body.name;
+          bindTokenToProject(authCheck.tokenId, boundName, tokenFile);
           result.token_consumed = true;
+          result.token_bound_project = boundName;
         } else {
           result.token_consumed = false;
         }
@@ -282,15 +408,22 @@ function createAppServer(deps = {}) {
 
     const deleteAppMatch = pathname.match(/^\/api\/deploy\/apps\/([^/]+)$/);
     if (method === "DELETE" && deleteAppMatch) {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      const appName = decodeURIComponent(deleteAppMatch[1]);
+      const authCheck = verifyTokenRole(req, {
+        allowDeployToken: true,
+        action: "delete_project",
+        targetApp: appName,
+        tokenFile,
+      });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
-      const appName = decodeURIComponent(deleteAppMatch[1]);
       const result = deleteAppFn(appName);
       if (!result.ok) {
         return sendJson(res, result.status || 400, result);
       }
+      const released = releaseTokenForProject(appName, tokenFile);
+      result.tokens_released = released;
       return sendJson(res, 200, result);
     }
 

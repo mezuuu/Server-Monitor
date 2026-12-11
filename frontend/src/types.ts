@@ -184,6 +184,51 @@ export interface ProjectDetail extends DeployedApp {
   expose_cmd: string | null;
 }
 
+export interface TokenPermissions {
+  can_deploy: boolean;
+  can_redeploy: boolean;
+  can_edit_config: boolean;
+  can_control_service: boolean;
+  can_expose_tunnel: boolean;
+  can_delete_project: boolean;
+}
+
+export interface AuthSession {
+  role: "root" | "deploy";
+  token_id: string | null;
+  label: string;
+  status: string;
+  bound_project: string | null;
+  permissions: TokenPermissions;
+  can_deploy_now: boolean;
+}
+
+export interface TokenRecord {
+  id: string;
+  label: string;
+  token: string;
+  status: "available" | "bound" | "restricted" | "revoked";
+  revoked: boolean;
+  used: boolean;
+  bound_project: string | null;
+  created_at: string;
+  used_at: string | null;
+  released_at: string | null;
+  permissions: TokenPermissions;
+}
+
+export interface TokensListResponse {
+  ok: boolean;
+  root: {
+    configured: boolean;
+    masked: string | null;
+    role: "root";
+    status: string;
+  };
+  tokens: TokenRecord[];
+  error?: string;
+}
+
 export interface DeployResponse {
   ok: boolean;
   error?: string;
@@ -191,6 +236,7 @@ export interface DeployResponse {
   public_url?: string | null;
   expose_cmd?: string;
   token_consumed?: boolean;
+  token_bound_project?: string | null;
   health_check?: HealthCheckReport | null;
   logs?: string[];
   app?: {

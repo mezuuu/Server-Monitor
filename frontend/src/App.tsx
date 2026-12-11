@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import type { DeployedApp, LogsResponse, OverviewResponse } from "./types";
+import type { AuthSession, DeployedApp, LogsResponse, OverviewResponse } from "./types";
 import { RingGauge, SemiGauge, TopBarsCard, WaveSparkCard } from "./components/Gauges";
 import { DeployPanel } from "./components/DeployPanel";
 import { ManagePanel } from "./components/ManagePanel";
+import { TokensPanel } from "./components/TokensPanel";
 
 const POLL_MS = 2000;
 const TOKEN_KEY = "ratel_monitor_token";
@@ -16,7 +17,7 @@ const DEFAULT_SERVICES = [
 
 const BAR_COLOR_VARS = ["--bar-1", "--bar-2", "--bar-3", "--bar-4"];
 
-type TabKey = "metrics" | "deploy" | "manage" | "logs";
+type TabKey = "metrics" | "deploy" | "manage" | "tokens" | "logs";
 
 function formatUptime(sec: number): string {
   const s = Math.max(0, Number(sec) || 0);
@@ -83,7 +84,7 @@ export default function App() {
   const [tokenInput, setTokenInput] = useState("");
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [tokenChecking, setTokenChecking] = useState(false);
-  const [tokenRole, setTokenRole] = useState<"root" | "deploy" | null>(null);
+  const [authSession, setAuthSession] = useState<AuthSession | null>(null);
   const [savedToken, setSavedToken] = useState<string>(() => {
     try {
       return sessionStorage.getItem(TOKEN_KEY) || "";
@@ -111,36 +112,53 @@ export default function App() {
     }
   }, [theme]);
 
-  // Re-verify persisted sessionStorage token on page load to restore exact role and clear stale 1x tokens
-  useEffect(() => {
-    if (!savedToken) return;
-    let active = true;
-    fetch("/api/auth/check", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${savedToken}` },
-    })
-      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
-      .then(({ ok, d }) => {
-        if (!active) return;
-        if (ok && d?.ok && (d.role === "root" || d.role === "deploy")) {
-          setTokenRole(d.role);
-        } else {
-          try {
-            sessionStorage.removeItem(TOKEN_KEY);
-          } catch {
-            // ignore
-          }
-          setSavedToken("");
-          setTokenRole(null);
-        }
-      })
-      .catch(() => {
-        // ignore transient network errors on initial check
+  const refreshAuth = useCallback(async (tok?: string) => {
+    const activeToken = tok !== undefined ? tok : savedToken;
+    if (!activeToken) {
+      setAuthSession(null);
+      return;
+    }
+    try {
+      const res = await fetch("/api/auth/check", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${activeToken}` },
       });
-    return () => {
-      active = false;
-    };
+      const d = (await res.json()) as Partial<AuthSession> & { ok?: boolean };
+      if (res.ok && d?.ok && (d.role === "root" || d.role === "deploy")) {
+        setAuthSession({
+          role: d.role,
+          token_id: d.token_id ?? null,
+          label: d.label || "",
+          status: d.status || "active",
+          bound_project: d.bound_project ?? null,
+          permissions: d.permissions || {
+            can_deploy: true,
+            can_redeploy: true,
+            can_edit_config: true,
+            can_control_service: true,
+            can_expose_tunnel: true,
+            can_delete_project: true,
+          },
+          can_deploy_now: Boolean(d.can_deploy_now),
+        });
+      } else {
+        try {
+          sessionStorage.removeItem(TOKEN_KEY);
+        } catch {
+          // ignore
+        }
+        setSavedToken("");
+        setAuthSession(null);
+      }
+    } catch {
+      // ignore transient network errors
+    }
   }, [savedToken]);
+
+  // Re-verify persisted sessionStorage token on mount / token change
+  useEffect(() => {
+    void refreshAuth(savedToken);
+  }, [savedToken, refreshAuth]);
 
   const fetchOverview = useCallback(async () => {
     try {
@@ -196,7 +214,7 @@ export default function App() {
         method: "POST",
         headers: { Authorization: `Bearer ${trimmed}` },
       });
-      const data = (await res.json()) as { ok?: boolean; role?: "root" | "deploy"; error?: string };
+      const data = (await res.json()) as Partial<AuthSession> & { ok?: boolean; error?: string };
       if (!res.ok || !data.ok) {
         setTokenError(data.error || "Invalid token");
         return;
@@ -207,7 +225,22 @@ export default function App() {
         // ignore
       }
       setSavedToken(trimmed);
-      setTokenRole(data.role || "deploy");
+      setAuthSession({
+        role: data.role || "deploy",
+        token_id: data.token_id ?? null,
+        label: data.label || "",
+        status: data.status || "active",
+        bound_project: data.bound_project ?? null,
+        permissions: data.permissions || {
+          can_deploy: true,
+          can_redeploy: true,
+          can_edit_config: true,
+          can_control_service: true,
+          can_expose_tunnel: true,
+          can_delete_project: true,
+        },
+        can_deploy_now: Boolean(data.can_deploy_now),
+      });
       setTokenInput("");
       setTokenOpen(false);
     } catch (err) {
@@ -224,7 +257,7 @@ export default function App() {
       // ignore
     }
     setSavedToken("");
-    setTokenRole(null);
+    setAuthSession(null);
     setTokenError(null);
     setTokenInput("");
   };
@@ -394,9 +427,11 @@ export default function App() {
               onClick={() => setTokenOpen((o) => !o)}
             >
               {savedToken
-                ? tokenRole === "root"
+                ? authSession?.role === "root"
                   ? "Root Token"
-                  : "1x Deploy Token"
+                  : authSession?.bound_project
+                  ? `Scoped: ${authSession.bound_project}`
+                  : "Deploy Token"
                 : "Monitor Token"}
             </button>
 
@@ -418,6 +453,7 @@ export default function App() {
                 ["metrics", "Metrics"],
                 ["deploy", "Deploy Server"],
                 ["manage", "Manage"],
+                ["tokens", "Tokens"],
                 ["logs", "Logs"],
               ] as [TabKey, string][]
             ).map(([key, label]) => (
@@ -757,7 +793,12 @@ export default function App() {
                                   <button
                                     type="button"
                                     className="btn btn-secondary btn-sm"
-                                    disabled={!controlsEnabled || !savedToken || isBusy}
+                                    disabled={
+                                      !controlsEnabled ||
+                                      !savedToken ||
+                                      authSession?.role !== "root" ||
+                                      isBusy
+                                    }
                                     onClick={() => void handleRestart(item.name)}
                                   >
                                     {isBusy ? "..." : "Restart"}
@@ -838,9 +879,14 @@ export default function App() {
           <DeployPanel
             apps={apps}
             token={savedToken}
+            authSession={authSession}
             deployEnabled={deployEnabled}
             onOpenToken={() => setTokenOpen(true)}
-            onTokenConsumed={handleClearToken}
+            onAuthRefresh={() => void refreshAuth()}
+            onOpenProject={(projName) => {
+              setSelectedProject(projName);
+              setActiveTab("manage");
+            }}
             onRefresh={() => {
               void fetchOverview();
               void fetchApps();
@@ -855,13 +901,26 @@ export default function App() {
             selectedProject={selectedProject}
             onSelectProject={setSelectedProject}
             token={savedToken}
+            authSession={authSession}
             onOpenToken={() => setTokenOpen(true)}
-            onTokenConsumed={handleClearToken}
+            onAuthRefresh={() => void refreshAuth()}
             onRefresh={() => {
               void fetchOverview();
               void fetchApps();
             }}
             onGoToDeploy={() => setActiveTab("deploy")}
+          />
+        )}
+
+        {activeTab === "tokens" && (
+          <TokensPanel
+            token={savedToken}
+            authSession={authSession}
+            onOpenToken={() => setTokenOpen(true)}
+            onInspectProject={(projName) => {
+              setSelectedProject(projName);
+              setActiveTab("manage");
+            }}
           />
         )}
 

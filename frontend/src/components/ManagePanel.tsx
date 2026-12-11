@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import type { DeployedApp, DeployResponse, LogsResponse, PreviewInfo, ProjectDetail } from "../types";
+import type {
+  AuthSession,
+  DeployedApp,
+  DeployResponse,
+  LogsResponse,
+  PreviewInfo,
+  ProjectDetail,
+} from "../types";
 import { LiveSitePreview } from "./LiveSitePreview";
 import { EnvEditor } from "./EnvEditor";
 
@@ -8,8 +15,9 @@ interface ManagePanelProps {
   selectedProject: string | null;
   onSelectProject: (name: string | null) => void;
   token: string;
+  authSession: AuthSession | null;
   onOpenToken: () => void;
-  onTokenConsumed: () => void;
+  onAuthRefresh: () => void;
   onRefresh: () => void;
   onGoToDeploy: () => void;
 }
@@ -42,8 +50,9 @@ export function ManagePanel({
   selectedProject,
   onSelectProject,
   token,
+  authSession,
   onOpenToken,
-  onTokenConsumed,
+  onAuthRefresh,
   onRefresh,
   onGoToDeploy,
 }: ManagePanelProps) {
@@ -268,7 +277,7 @@ export function ManagePanel({
       const data = (await res.json()) as DeployResponse;
       setRedeployResult(data);
       if (data.ok) {
-        if (data.token_consumed) onTokenConsumed();
+        onAuthRefresh();
         onRefresh();
         void loadDetail(selectedProject);
         void loadPreview(selectedProject);
@@ -357,6 +366,7 @@ export function ManagePanel({
       const data = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       onSelectProject(null);
+      onAuthRefresh();
       onRefresh();
     } catch (err) {
       setActionMsg(`Delete failed: ${err instanceof Error ? err.message : "Error"}`);
@@ -366,6 +376,28 @@ export function ManagePanel({
   };
 
   const proj = detail || apps.find((a) => a.name === selectedProject) || null;
+  const isRoot = authSession?.role === "root";
+  const isScopedOwner = Boolean(
+    authSession?.role === "deploy" && proj && authSession.bound_project === proj.name
+  );
+  const canEditConfig = Boolean(
+    isRoot || (isScopedOwner && authSession?.permissions?.can_edit_config)
+  );
+  const canRedeploy = Boolean(
+    isRoot || (isScopedOwner && authSession?.permissions?.can_redeploy)
+  );
+  const canControl = Boolean(
+    isRoot || (isScopedOwner && authSession?.permissions?.can_control_service)
+  );
+  const canExpose = Boolean(
+    isRoot || (isScopedOwner && authSession?.permissions?.can_expose_tunnel)
+  );
+  const canDelete = Boolean(
+    isRoot || (isScopedOwner && authSession?.permissions?.can_delete_project)
+  );
+  const isScopedReadOnly = Boolean(
+    authSession?.role === "deploy" && proj && authSession.bound_project !== proj.name
+  );
 
   // Compute actionable Vercel-style Recommendations dynamically from live state
   const recommendations = useMemo(() => {
@@ -519,6 +551,9 @@ export function ManagePanel({
                       <span className={`pill-mini ${app.protected ? "pill-core" : "pill-user"}`}>
                         {app.protected ? "Core" : app.stack || app.mode}
                       </span>
+                      {authSession?.role === "deploy" && authSession.bound_project === app.name && (
+                        <span className="pill-mini pill-ok">Your Project</span>
+                      )}
                     </div>
                     <span className={`status-badge ${statusBadgeClass(effectiveStatus)}`}>
                       <span className="status-dot" aria-hidden="true" />
@@ -571,7 +606,7 @@ export function ManagePanel({
         </div>
 
         <div className="vc-breadcrumb-actions">
-          {proj && !proj.protected && proj.repo_url && (
+          {proj && !proj.protected && proj.repo_url && canRedeploy && (
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -581,7 +616,7 @@ export function ManagePanel({
               {actionBusy ? "Redeploying..." : "Redeploy"}
             </button>
           )}
-          {proj?.name !== "tunnel-manager" && (
+          {proj?.name !== "tunnel-manager" && canControl && (
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -646,7 +681,7 @@ export function ManagePanel({
                     </p>
                   </div>
                   <div className="row-btns">
-                    {!proj.protected && proj.name !== "tunnel-manager" && (
+                    {!proj.protected && proj.name !== "tunnel-manager" && canControl && (
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
@@ -675,9 +710,9 @@ export function ManagePanel({
                     preview={preview}
                     previewLoading={previewLoading}
                     onReloadPreview={() => void loadPreview(proj.name)}
-                    onExposeTunnel={() => void handleExposeTunnel()}
-                    onStartService={() => void handlePm2Action("start")}
-                    canExpose={Boolean(detail?.expose_cmd)}
+                    onExposeTunnel={canExpose ? () => void handleExposeTunnel() : undefined}
+                    onStartService={canControl ? () => void handlePm2Action("start") : undefined}
+                    canExpose={Boolean(detail?.expose_cmd && canExpose)}
                     actionBusy={actionBusy}
                   />
 
@@ -951,7 +986,12 @@ export function ManagePanel({
                 <div>
                   <h3 className="nd-section-heading">Project Settings</h3>
                   <p className="nd-sub">
-                    Full project configuration for <span className="mono">{selectedProject}</span> (Root Token required to save).
+                    Full project configuration for <span className="mono">{selectedProject}</span>{" "}
+                    {isRoot
+                      ? "(Root Token unlocked)."
+                      : isScopedOwner
+                      ? "(Scoped owner access based on token permissions)."
+                      : "(Root Token or project-owner token required)."}
                   </p>
                 </div>
               </div>
@@ -960,14 +1000,38 @@ export function ManagePanel({
                 <div className="nd-notice-warn">
                   Core Ratel Cell service settings are locked to protect server stability.
                 </div>
+              ) : isScopedReadOnly ? (
+                <div className="nd-notice-warn">
+                  <div>
+                    <strong>Read-Only Access:</strong> Your token is restricted to{" "}
+                    <code className="mono">{authSession?.bound_project || "no project yet"}</code> and cannot configure{" "}
+                    <code className="mono">{selectedProject}</code>.
+                  </div>
+                  {authSession?.bound_project && (
+                    <button
+                      type="button"
+                      className="btn btn-live btn-sm"
+                      onClick={() => onSelectProject(authSession.bound_project!)}
+                    >
+                      Open {authSession.bound_project}
+                    </button>
+                  )}
+                </div>
               ) : (
                 <div className="vc-settings-wrap">
                   {!token && (
                     <div className="nd-notice-warn">
-                      <span>Unlock your <strong>Root Token</strong> to save settings, edit .env secrets, or manage tunnels.</span>
+                      <span>Unlock your <strong>Root Token</strong> or owner token to save settings, edit .env secrets, or manage tunnels.</span>
                       <button type="button" className="btn btn-primary btn-sm" onClick={onOpenToken}>
                         Enter Token
                       </button>
+                    </div>
+                  )}
+                  {isScopedOwner && !canEditConfig && (
+                    <div className="nd-notice-warn">
+                      <span>
+                        <strong>Config Edit Disabled:</strong> Root Admin disabled <code>can_edit_config</code> for your token.
+                      </span>
                     </div>
                   )}
 
@@ -1078,7 +1142,7 @@ export function ManagePanel({
                       </div>
 
                       <div className="row-btns">
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !canEditConfig}>
                           {savingCfg ? "Saving..." : "Save General"}
                         </button>
                       </div>
@@ -1193,14 +1257,14 @@ export function ManagePanel({
                       </div>
 
                       <div className="row-btns">
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !canEditConfig}>
                           {savingCfg ? "Saving..." : "Save Build Settings"}
                         </button>
-                        {cfgRepoUrl && (
+                        {cfgRepoUrl && canRedeploy && (
                           <button
                             type="button"
                             className="btn btn-live btn-sm"
-                            disabled={savingCfg || actionBusy || !token}
+                            disabled={savingCfg || actionBusy || !canEditConfig}
                             onClick={() => void handleSaveConfig(undefined, "redeploy")}
                           >
                             Save &amp; Redeploy
@@ -1225,17 +1289,19 @@ export function ManagePanel({
 
                       {detail?.env_text !== null && (
                         <div className="row-btns">
-                          <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                          <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !canEditConfig}>
                             {savingCfg ? "Saving..." : "Save .env"}
                           </button>
-                          <button
-                            type="button"
-                            className="btn btn-live btn-sm"
-                            disabled={savingCfg || actionBusy || !token}
-                            onClick={() => void handleSaveConfig(undefined, "restart")}
-                          >
-                            Save &amp; Restart
-                          </button>
+                          {canControl && (
+                            <button
+                              type="button"
+                              className="btn btn-live btn-sm"
+                              disabled={savingCfg || actionBusy || !canEditConfig}
+                              onClick={() => void handleSaveConfig(undefined, "restart")}
+                            >
+                              Save &amp; Restart
+                            </button>
+                          )}
                         </div>
                       )}
                     </form>
@@ -1295,14 +1361,14 @@ export function ManagePanel({
                       </label>
 
                       <div className="row-btns">
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !canEditConfig}>
                           {savingCfg ? "Saving..." : "Save Networking"}
                         </button>
-                        {detail?.expose_cmd && (
+                        {detail?.expose_cmd && canExpose && (
                           <button
                             type="button"
                             className="btn btn-live btn-sm"
-                            disabled={actionBusy || !token}
+                            disabled={actionBusy || !canExpose}
                             onClick={() => void handleExposeTunnel()}
                           >
                             {actionBusy ? "Exposing..." : proj?.public_url ? "Refresh Public Tunnel" : "Expose Public URL"}
@@ -1350,14 +1416,14 @@ export function ManagePanel({
                       )}
 
                       <div className="row-btns">
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !canEditConfig}>
                           {savingCfg ? "Saving..." : "Save Git Config"}
                         </button>
-                        {cfgRepoUrl && (
+                        {cfgRepoUrl && canRedeploy && (
                           <button
                             type="button"
                             className="btn btn-live btn-sm"
-                            disabled={savingCfg || actionBusy || !token}
+                            disabled={savingCfg || actionBusy || !canEditConfig}
                             onClick={() => void handleSaveConfig(undefined, "redeploy")}
                           >
                             Save &amp; Redeploy
@@ -1380,7 +1446,7 @@ export function ManagePanel({
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
-                            disabled={actionBusy || !token}
+                            disabled={actionBusy || !canControl}
                             onClick={() => void handlePm2Action("restart")}
                           >
                             Restart Service
@@ -1388,7 +1454,7 @@ export function ManagePanel({
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
-                            disabled={actionBusy || !token}
+                            disabled={actionBusy || !canControl}
                             onClick={() => void handlePm2Action(proj?.pm2_status === "online" ? "stop" : "start")}
                           >
                             {proj?.pm2_status === "online" ? "Stop Service" : "Start Service"}
@@ -1402,14 +1468,23 @@ export function ManagePanel({
                             <strong>Delete Project</strong>
                             <p className="nd-sub">
                               Permanently removes <span className="mono">~/apps/{selectedProject}</span>, stops PM2,
-                              and closes its Cloudflare Tunnel. Type <code className="mono">{selectedProject}</code> below to confirm.
+                              and closes its Cloudflare Tunnel.
+                              {isScopedOwner &&
+                                " Deleting your project will also free your token so you can deploy a new project."}
+                              {" "}Type <code className="mono">{selectedProject}</code> below to confirm.
                             </p>
                           </div>
+                          {!canDelete && isScopedOwner && (
+                            <div className="nd-notice-warn">
+                              Delete permission (<code>can_delete_project</code>) is disabled for this token.
+                            </div>
+                          )}
                           <div className="form-row-2">
                             <input
                               id="cfg-delete-confirm"
                               type="text"
                               className="input mono"
+                              disabled={!canDelete}
                               placeholder={`Type ${selectedProject} to confirm`}
                               value={deleteConfirm}
                               onChange={(e) => setDeleteConfirm(e.target.value)}
@@ -1417,7 +1492,7 @@ export function ManagePanel({
                             <button
                               type="button"
                               className="btn btn-danger btn-sm"
-                              disabled={actionBusy || !token || deleteConfirm.trim() !== selectedProject}
+                              disabled={actionBusy || !canDelete || deleteConfirm.trim() !== selectedProject}
                               onClick={() => void handleDeleteProject()}
                             >
                               Delete Project Permanently
