@@ -930,6 +930,10 @@ input:disabled {
   gap: 6px;
 }
 
+.seg-group-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
 .seg-btn {
   min-height: 42px;
   padding: 6px 10px;

@@ -37,6 +37,7 @@ export function DeployPanel({
   const [repoUrl, setRepoUrl] = useState("");
 
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [target, setTarget] = useState<"auto" | "backend" | "frontend">("auto");
   const [stack, setStack] = useState("auto");
   const [port, setPort] = useState("");
   const [branch, setBranch] = useState("");
@@ -82,6 +83,7 @@ export function DeployPanel({
     try {
       const payload: Record<string, unknown> = {
         name: name.trim().toLowerCase(),
+        target,
         stack,
         port: port.trim() ? parseInt(port.trim(), 10) : "auto",
         source,
@@ -316,12 +318,46 @@ export function DeployPanel({
               aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((s) => !s)}
             >
-              {showAdvanced ? "Hide Advanced Options" : "Advanced Options (Stack, Port, Subdir, .env)"}
+              {showAdvanced ? "Hide Advanced Options" : "Advanced Options (BE/FE, Stack, Port, .env - Optional)"}
             </button>
           </div>
 
           {showAdvanced && (
             <div className="upload-box">
+              <p className="nd-sub">
+                All fields in Advanced Options are optional. Leave them blank or on Auto to let the server detect automatically.
+              </p>
+
+              <div className="field-group">
+                <span className="field-label">Deploy Target (Optional: auto-detects backend/ or frontend/ folder in monorepos)</span>
+                <div className="seg-group seg-group-3" role="group" aria-label="Deploy target layer">
+                  <button
+                    type="button"
+                    className={`seg-btn ${target === "auto" ? "seg-active" : ""}`}
+                    aria-pressed={target === "auto"}
+                    onClick={() => setTarget("auto")}
+                  >
+                    Auto
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${target === "backend" ? "seg-active" : ""}`}
+                    aria-pressed={target === "backend"}
+                    onClick={() => setTarget("backend")}
+                  >
+                    Backend (BE)
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${target === "frontend" ? "seg-active" : ""}`}
+                    aria-pressed={target === "frontend"}
+                    onClick={() => setTarget("frontend")}
+                  >
+                    Frontend (FE)
+                  </button>
+                </div>
+              </div>
+
               <div className="form-row-3">
                 <div className="field-group">
                   <label htmlFor="deploy-stack" className="field-label">

@@ -21,6 +21,10 @@ const ALLOWED_STACKS = new Set([
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_UPLOAD_FILES = 600;
 
+const ALLOWED_TARGETS = new Set(["auto", "backend", "frontend"]);
+const BACKEND_SUBDIR_CANDIDATES = ["backend", "server", "api", "apps/api", "apps/backend"];
+const FRONTEND_SUBDIR_CANDIDATES = ["frontend", "client", "web", "ui", "apps/web", "apps/frontend"];
+
 const RUNTIME_PKG_MAP = {
   python: { bin: "python3", pkgs: ["python"] },
   go: { bin: "go", pkgs: ["golang"] },
@@ -159,13 +163,10 @@ function validateDeployRequest(body) {
     };
   }
 
-  // Support legacy mode ("backend"/"frontend") or universal stack ("auto", "python", "go", "rust", "php", ...)
-  let stack = String(body.stack || "").trim().toLowerCase();
-  if (!stack) {
-    if (body.mode === "frontend") stack = "node-frontend";
-    else if (body.mode === "backend") stack = "auto";
-    else stack = "auto";
-  }
+  const rawTarget = String(body.target || body.mode || "auto").trim().toLowerCase();
+  const target = ALLOWED_TARGETS.has(rawTarget) ? rawTarget : "auto";
+
+  let stack = String(body.stack || "auto").trim().toLowerCase();
   if (!ALLOWED_STACKS.has(stack)) {
     return { ok: false, status: 400, error: `Unsupported stack '${stack}'` };
   }
@@ -199,6 +200,7 @@ function validateDeployRequest(body) {
       ok: true,
       config: {
         name,
+        target,
         stack,
         port: rawPort ?? "auto",
         source,
@@ -231,6 +233,7 @@ function validateDeployRequest(body) {
     ok: true,
     config: {
       name,
+      target,
       stack,
       port: rawPort ?? "auto",
       source,
@@ -310,8 +313,53 @@ function ensureRuntime(stack, logs) {
   return { ok: true };
 }
 
-function detectStack(appDir, requestedStack = "auto") {
+function resolveTargetSubdir(sourceRoot, target = "auto", requestedSubdir = "") {
+  if (requestedSubdir) {
+    const sub = path.resolve(sourceRoot, requestedSubdir);
+    if (!sub.startsWith(path.resolve(sourceRoot) + path.sep) || !fs.existsSync(sub)) {
+      return { ok: false, error: `Subdirectory '${requestedSubdir}' not found in source` };
+    }
+    return { ok: true, dir: sub, autoSubdir: requestedSubdir };
+  }
+
+  const has = (rel) => fs.existsSync(path.join(sourceRoot, rel));
+
+  if (target === "backend") {
+    const rootLooksBackend =
+      has("server.js") ||
+      has("index.js") ||
+      has("go.mod") ||
+      has("Cargo.toml") ||
+      has("requirements.txt") ||
+      has("main.py") ||
+      has("app.py");
+    if (!rootLooksBackend) {
+      for (const cand of BACKEND_SUBDIR_CANDIDATES) {
+        const p = path.join(sourceRoot, cand);
+        if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+          return { ok: true, dir: p, autoSubdir: cand };
+        }
+      }
+    }
+  } else if (target === "frontend") {
+    const rootLooksFrontend =
+      has("index.html") || has("vite.config.ts") || has("vite.config.js") || has("dist/index.html");
+    if (!rootLooksFrontend) {
+      for (const cand of FRONTEND_SUBDIR_CANDIDATES) {
+        const p = path.join(sourceRoot, cand);
+        if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+          return { ok: true, dir: p, autoSubdir: cand };
+        }
+      }
+    }
+  }
+
+  return { ok: true, dir: sourceRoot, autoSubdir: null };
+}
+
+function detectStack(appDir, requestedStack = "auto", target = "auto") {
   if (requestedStack && requestedStack !== "auto") return requestedStack;
+  if (target === "frontend") return "node-frontend";
 
   const has = (rel) => fs.existsSync(path.join(appDir, rel));
 
@@ -320,6 +368,10 @@ function detectStack(appDir, requestedStack = "auto") {
   if (has("composer.json") || has("index.php") || has("public/index.php")) return "php";
   if (has("requirements.txt") || has("pyproject.toml") || has("app.py") || has("main.py") || has("server.py")) {
     return "python";
+  }
+
+  if (target === "backend") {
+    return "node-backend";
   }
 
   if (has("package.json")) {
@@ -567,13 +619,13 @@ async function executeDeploy(body) {
       logs.push(`Uploaded ${writeRes.count} files (${Math.round(writeRes.totalBytes / 1024)} KB)`);
     }
 
-    if (cfg.subdir) {
-      const sub = path.resolve(sourceRoot, cfg.subdir);
-      if (!sub.startsWith(path.resolve(sourceRoot) + path.sep) || !fs.existsSync(sub)) {
-        return { ok: false, status: 400, error: `Subdirectory '${cfg.subdir}' not found in source`, logs };
-      }
-      sourceRoot = sub;
-      logs.push(`Using subdirectory: ${cfg.subdir}`);
+    const resolvedSub = resolveTargetSubdir(sourceRoot, cfg.target, cfg.subdir);
+    if (!resolvedSub.ok) {
+      return { ok: false, status: 400, error: resolvedSub.error, logs };
+    }
+    sourceRoot = resolvedSub.dir;
+    if (resolvedSub.autoSubdir) {
+      logs.push(`Using directory: ${resolvedSub.autoSubdir}`);
     }
 
     // Preserve .env and auth_info across redeploys
@@ -612,8 +664,8 @@ async function executeDeploy(body) {
       logs.push("Updated .env file");
     }
 
-    const detectedStack = detectStack(appDir, cfg.stack);
-    logs.push(`[2/5] Detected stack: ${detectedStack}`);
+    const detectedStack = detectStack(appDir, cfg.stack, cfg.target);
+    logs.push(`[2/5] Target: ${cfg.target} | Detected stack: ${detectedStack}`);
 
     const rtCheck = ensureRuntime(detectedStack, logs);
     if (!rtCheck.ok) {
@@ -845,7 +897,9 @@ module.exports = {
   PROTECTED_APPS,
   RESERVED_PORTS,
   ALLOWED_STACKS,
+  ALLOWED_TARGETS,
   validateDeployRequest,
+  resolveTargetSubdir,
   allocatePort,
   detectStack,
   listDeployedApps,

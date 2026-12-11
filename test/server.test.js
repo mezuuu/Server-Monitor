@@ -7,7 +7,12 @@ const {
   parseProcNetDev,
   isAllowedService,
 } = require("../src/monitor");
-const { validateDeployRequest, detectStack, allocatePort } = require("../src/deployer");
+const {
+  validateDeployRequest,
+  resolveTargetSubdir,
+  detectStack,
+  allocatePort,
+} = require("../src/deployer");
 const { createGistSync } = require("../src/gistSync");
 const { addDeployToken, readTokenStore } = require("../src/tokens");
 const redirectHandler = require("../redirect-vercel/api/index");
@@ -154,6 +159,28 @@ describe("deploy request validation", () => {
       assert.ok(fresh.port >= 4101);
     } finally {
       fs.rmSync(appsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-selects backend/ or frontend/ folder in monorepo when target BE or FE is chosen", () => {
+    const mono = fs.mkdtempSync(path.join(os.tmpdir(), "monorepo-"));
+    try {
+      fs.mkdirSync(path.join(mono, "backend"), { recursive: true });
+      fs.mkdirSync(path.join(mono, "frontend"), { recursive: true });
+      fs.writeFileSync(path.join(mono, "backend", "server.js"), "");
+      fs.writeFileSync(path.join(mono, "frontend", "index.html"), "");
+
+      const be = resolveTargetSubdir(mono, "backend", "");
+      assert.equal(be.ok, true);
+      assert.equal(be.autoSubdir, "backend");
+      assert.equal(detectStack(be.dir, "auto", "backend"), "node-backend");
+
+      const fe = resolveTargetSubdir(mono, "frontend", "");
+      assert.equal(fe.ok, true);
+      assert.equal(fe.autoSubdir, "frontend");
+      assert.equal(detectStack(fe.dir, "auto", "frontend"), "node-frontend");
+    } finally {
+      fs.rmSync(mono, { recursive: true, force: true });
     }
   });
 });
