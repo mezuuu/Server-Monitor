@@ -12,6 +12,7 @@ const {
 const {
   listDeployedApps,
   getAppDetail,
+  getAppPreview,
   updateAppConfig,
   redeployApp,
   runAppAction,
@@ -42,6 +43,8 @@ function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
   });
   res.end(JSON.stringify(payload, null, 2));
 }
@@ -86,6 +89,8 @@ function serveStatic(res, reqPath) {
     res.writeHead(200, {
       "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
       "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
     });
     res.end(content);
   });
@@ -98,6 +103,7 @@ function createAppServer(deps = {}) {
   const restartFn = deps.restartService || restartService;
   const listAppsFn = deps.listDeployedApps || listDeployedApps;
   const appDetailFn = deps.getAppDetail || getAppDetail;
+  const appPreviewFn = deps.getAppPreview || getAppPreview;
   const updateAppConfigFn = deps.updateAppConfig || updateAppConfig;
   const redeployAppFn = deps.redeployApp || redeployApp;
   const appActionFn = deps.runAppAction || runAppAction;
@@ -159,9 +165,19 @@ function createAppServer(deps = {}) {
       return sendJson(res, 200, result);
     }
 
+    const appPreviewMatch = pathname.match(/^\/api\/apps\/([^/]+)\/preview$/);
+    if (method === "GET" && appPreviewMatch) {
+      const appName = decodeURIComponent(appPreviewMatch[1]);
+      const result = await appPreviewFn(appName);
+      if (!result.ok) {
+        return sendJson(res, result.status || 404, { error: result.error });
+      }
+      return sendJson(res, 200, result);
+    }
+
     const appConfigMatch = pathname.match(/^\/api\/apps\/([^/]+)\/config$/);
     if (method === "PUT" && appConfigMatch) {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
@@ -229,7 +245,7 @@ function createAppServer(deps = {}) {
 
     const appExposeMatch = pathname.match(/^\/api\/apps\/([^/]+)\/expose$/);
     if (method === "POST" && appExposeMatch) {
-      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }

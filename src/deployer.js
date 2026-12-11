@@ -4,12 +4,101 @@ const net = require("net");
 const path = require("path");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
-const { verifyLocalHttp } = require("./healthCheck");
+const { verifyLocalHttp, probeAppPreview } = require("./healthCheck");
 
 const PROTECTED_APPS = new Set(["wa-bot", "server-monitor", "tunnel-manager"]);
 const RESERVED_PORTS = new Set([3000, 7860, 8022]);
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const BRANCH_RE = /^[a-zA-Z0-9._/-]{1,64}$/;
+const HEALTH_PATH_RE = /^\/[a-zA-Z0-9._/?&=%-]{0,120}$/;
+const BLOCKED_CMD_BINS = new Set([
+  "rm",
+  "rmdir",
+  "dd",
+  "mkfs",
+  "shutdown",
+  "reboot",
+  "halt",
+  "chmod",
+  "chown",
+  "kill",
+  "pkill",
+  "killall",
+  "su",
+  "sudo",
+  "sh",
+  "bash",
+  "zsh",
+  "ash",
+  "dash",
+  "curl",
+  "wget",
+  "nc",
+  "ncat",
+  "ssh",
+  "scp",
+  "eval",
+  "exec",
+]);
+
+function parseSafeCommand(rawCmd) {
+  const raw = String(rawCmd || "").trim();
+  if (!raw) return { ok: true, empty: true, bin: "", args: [], raw: "" };
+  if (raw.length > 180) {
+    return { ok: false, error: "Command override must be 180 characters or less" };
+  }
+  if (/[;&|`$<>\r\n]/.test(raw)) {
+    return { ok: false, error: "Command override cannot contain shell operators (;, &, |, `, $, <, >)" };
+  }
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote) return { ok: false, error: "Unclosed quote in command override" };
+  if (cur) tokens.push(cur);
+  if (!tokens.length) return { ok: true, empty: true, bin: "", args: [], raw: "" };
+
+  const bin = tokens[0];
+  const baseBin = path.basename(bin).toLowerCase();
+  if (bin.includes("..") || bin.startsWith("/")) {
+    return { ok: false, error: "Executable must be a command name or relative path inside project" };
+  }
+  if (BLOCKED_CMD_BINS.has(baseBin)) {
+    return { ok: false, error: `Executable '${baseBin}' is not allowed in command override` };
+  }
+  return { ok: true, empty: false, bin, args: tokens.slice(1), raw };
+}
+
+function validateSafeRelDir(rawDir, label = "directory") {
+  const clean = String(rawDir || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (clean && (clean.includes("..") || /[\s"'`$;|&<>]/.test(clean))) {
+    return { ok: false, error: `Invalid ${label} path` };
+  }
+  return { ok: true, value: clean };
+}
+
+function validateHealthPath(rawPath) {
+  const clean = String(rawPath || "/").trim() || "/";
+  if (!HEALTH_PATH_RE.test(clean) || clean.includes("..")) {
+    return { ok: false, error: "Health check path must start with '/' and contain valid URL characters" };
+  }
+  return { ok: true, value: clean };
+}
 const ALLOWED_STACKS = new Set([
   "auto",
   "node-backend",
@@ -254,6 +343,17 @@ function validateDeployRequest(body) {
     if (subdir && (subdir.includes("..") || /[\s"'`$;|&<>]/.test(subdir))) {
       return { ok: false, status: 400, error: "Invalid subdirectory path" };
     }
+    const outDirCheck = validateSafeRelDir(body.outputDir ?? body.output_dir ?? "", "output directory");
+    if (!outDirCheck.ok) return { ok: false, status: 400, error: outDirCheck.error };
+    const healthCheckPath = validateHealthPath(body.healthPath ?? body.health_path ?? "/");
+    if (!healthCheckPath.ok) return { ok: false, status: 400, error: healthCheckPath.error };
+    const instCmd = parseSafeCommand(body.installCmd ?? body.install_cmd ?? "");
+    if (!instCmd.ok) return { ok: false, status: 400, error: `Install command: ${instCmd.error}` };
+    const bldCmd = parseSafeCommand(body.buildCmd ?? body.build_cmd ?? "");
+    if (!bldCmd.ok) return { ok: false, status: 400, error: `Build command: ${bldCmd.error}` };
+    const stCmd = parseSafeCommand(body.startCmd ?? body.start_cmd ?? "");
+    if (!stCmd.ok) return { ok: false, status: 400, error: `Start command: ${stCmd.error}` };
+
     return {
       ok: true,
       config: {
@@ -268,6 +368,13 @@ function validateDeployRequest(body) {
         gitToken: String(body.gitToken || "").trim(),
         entry: String(body.entry || "").trim(),
         envText: String(body.envText || ""),
+        description: String(body.description || "").trim().slice(0, 240),
+        installCmd: instCmd.raw,
+        buildCmd: bldCmd.raw,
+        outputDir: outDirCheck.value,
+        startCmd: stCmd.raw,
+        healthPath: healthCheckPath.value,
+        autoExpose: body.autoExpose !== undefined ? Boolean(body.autoExpose) : body.auto_expose !== undefined ? Boolean(body.auto_expose) : true,
         skipTunnel: Boolean(body.skipTunnel),
       },
     };
@@ -302,6 +409,13 @@ function validateDeployRequest(body) {
       subdir: String(body.subdir || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""),
       entry: String(body.entry || "").trim(),
       envText: String(body.envText || ""),
+      description: String(body.description || "").trim().slice(0, 240),
+      installCmd: "",
+      buildCmd: "",
+      outputDir: "",
+      startCmd: "",
+      healthPath: "/",
+      autoExpose: body.autoExpose !== undefined ? Boolean(body.autoExpose) : true,
       skipTunnel: Boolean(body.skipTunnel),
     },
   };
@@ -789,6 +903,13 @@ function listDeployedApps(pm2List = [], tunnels = []) {
       branch: meta?.branch || "main",
       subdir: meta?.subdir || "",
       entry: meta?.entry || "",
+      description: meta?.description || "",
+      install_cmd: meta?.install_cmd || "",
+      build_cmd: meta?.build_cmd || "",
+      output_dir: meta?.output_dir || "",
+      start_cmd: meta?.start_cmd || "",
+      health_path: meta?.health_path || "/",
+      auto_expose: meta?.auto_expose !== undefined ? Boolean(meta.auto_expose) : true,
       commit_hash: meta?.commit_hash || null,
       commit_message: meta?.commit_message || null,
       status: pm2Status === "online" ? "ready" : deployStatus,
@@ -896,6 +1017,45 @@ async function updateAppConfig(name, body) {
   }
 
   const nextEntry = body.entry !== undefined ? String(body.entry).trim() : existing.entry || "";
+  const nextDesc =
+    body.description !== undefined
+      ? String(body.description).trim().slice(0, 240)
+      : existing.description || "";
+
+  const outDirCheck = validateSafeRelDir(
+    body.output_dir !== undefined ? body.output_dir : body.outputDir !== undefined ? body.outputDir : existing.output_dir || "",
+    "output directory"
+  );
+  if (!outDirCheck.ok) return { ok: false, status: 400, error: outDirCheck.error };
+
+  const healthPathCheck = validateHealthPath(
+    body.health_path !== undefined ? body.health_path : body.healthPath !== undefined ? body.healthPath : existing.health_path || "/"
+  );
+  if (!healthPathCheck.ok) return { ok: false, status: 400, error: healthPathCheck.error };
+
+  const instCmdCheck = parseSafeCommand(
+    body.install_cmd !== undefined ? body.install_cmd : body.installCmd !== undefined ? body.installCmd : existing.install_cmd || ""
+  );
+  if (!instCmdCheck.ok) return { ok: false, status: 400, error: `Install command: ${instCmdCheck.error}` };
+
+  const bldCmdCheck = parseSafeCommand(
+    body.build_cmd !== undefined ? body.build_cmd : body.buildCmd !== undefined ? body.buildCmd : existing.build_cmd || ""
+  );
+  if (!bldCmdCheck.ok) return { ok: false, status: 400, error: `Build command: ${bldCmdCheck.error}` };
+
+  const startCmdCheck = parseSafeCommand(
+    body.start_cmd !== undefined ? body.start_cmd : body.startCmd !== undefined ? body.startCmd : existing.start_cmd || ""
+  );
+  if (!startCmdCheck.ok) return { ok: false, status: 400, error: `Start command: ${startCmdCheck.error}` };
+
+  const nextAutoExpose =
+    body.auto_expose !== undefined
+      ? Boolean(body.auto_expose)
+      : body.autoExpose !== undefined
+      ? Boolean(body.autoExpose)
+      : existing.auto_expose !== undefined
+      ? Boolean(existing.auto_expose)
+      : true;
 
   if (typeof body.envText === "string") {
     const cleaned = body.envText.trim();
@@ -917,11 +1077,52 @@ async function updateAppConfig(name, body) {
     branch: nextBranch,
     subdir: nextSubdir,
     entry: nextEntry,
+    description: nextDesc,
+    install_cmd: instCmdCheck.raw,
+    build_cmd: bldCmdCheck.raw,
+    output_dir: outDirCheck.value,
+    start_cmd: startCmdCheck.raw,
+    health_path: healthPathCheck.value,
+    auto_expose: nextAutoExpose,
     repo_url: nextRepoUrl,
     updated_at: new Date().toISOString(),
   };
   writeDeployMeta(appDir, updated);
   return { ok: true, project: updated };
+}
+
+async function getAppPreview(name) {
+  const clean = String(name || "").trim().toLowerCase();
+  if (!SLUG_RE.test(clean)) {
+    return { ok: false, status: 400, error: "Invalid app name" };
+  }
+  const appsDir = getAppsDir();
+  const appDir = path.resolve(appsDir, clean);
+  if (!appDir.startsWith(path.resolve(appsDir) + path.sep) || !fs.existsSync(appDir)) {
+    return { ok: false, status: 404, error: `Project '${clean}' not found` };
+  }
+  const meta = readDeployMeta(appDir) || {};
+  const port = meta?.port || (clean === "wa-bot" ? 7860 : clean === "server-monitor" ? 3000 : null);
+  if (!port) {
+    return {
+      ok: true,
+      preview: {
+        reachable: false,
+        http_status: 0,
+        latency_ms: 0,
+        content_type: "",
+        is_html: false,
+        frame_allowed: false,
+        title: "",
+        description: "",
+        snippet: "",
+        warnings: ["No HTTP port configured for this service"],
+        checked_at: new Date().toISOString(),
+      },
+    };
+  }
+  const preview = await probeAppPreview(port, meta.health_path || "/");
+  return { ok: true, preview };
 }
 
 async function redeployApp(name, overrides = {}) {
@@ -952,8 +1153,15 @@ async function redeployApp(name, overrides = {}) {
     target: overrides.target ?? meta.target ?? "auto",
     port: overrides.port ?? meta.port ?? "auto",
     entry: overrides.entry ?? meta.entry ?? "",
+    description: overrides.description ?? meta.description ?? "",
+    installCmd: overrides.installCmd ?? meta.install_cmd ?? "",
+    buildCmd: overrides.buildCmd ?? meta.build_cmd ?? "",
+    outputDir: overrides.outputDir ?? meta.output_dir ?? "",
+    startCmd: overrides.startCmd ?? meta.start_cmd ?? "",
+    healthPath: overrides.healthPath ?? meta.health_path ?? "/",
+    autoExpose: overrides.autoExpose ?? (meta.auto_expose !== undefined ? meta.auto_expose : true),
     gitToken: overrides.gitToken || "",
-    skipTunnel: Boolean(overrides.skipTunnel),
+    skipTunnel: Boolean(overrides.skipTunnel) || meta.auto_expose === false,
   });
 }
 
@@ -1027,6 +1235,13 @@ async function executeDeploy(body) {
         branch: cfg.branch || "main",
         subdir: cfg.subdir || "",
         entry: cfg.entry || "",
+        description: cfg.description || "",
+        install_cmd: cfg.installCmd || "",
+        build_cmd: cfg.buildCmd || "",
+        output_dir: cfg.outputDir || "",
+        start_cmd: cfg.startCmd || "",
+        health_path: cfg.healthPath || "/",
+        auto_expose: cfg.autoExpose !== undefined ? Boolean(cfg.autoExpose) : true,
         commit_hash: commitInfo.commit_hash,
         commit_message: commitInfo.commit_message,
         status,
@@ -1167,7 +1382,37 @@ async function executeDeploy(body) {
       return false;
     };
 
-    if (detectedStack === "node-backend") {
+    const customInstall = parseSafeCommand(cfg.installCmd || "");
+    const customBuild = parseSafeCommand(cfg.buildCmd || "");
+    const customStart = parseSafeCommand(cfg.startCmd || "");
+
+    if (!customInstall.empty && customInstall.ok) {
+      logs.push(`[override] Running custom install command: ${customInstall.raw}`);
+      const cInst = runStep(customInstall.bin, customInstall.args, { cwd: appDir, env: pm2Env, timeout: 300000 });
+      if (!cInst.ok) return failStep(500, "Custom install command failed", cInst.output);
+      if (cInst.output) logs.push(cInst.output);
+    }
+
+    if (!customBuild.empty && customBuild.ok) {
+      logs.push(`[override] Running custom build command: ${customBuild.raw}`);
+      const cBld = runStep(customBuild.bin, customBuild.args, { cwd: appDir, env: pm2Env, timeout: 300000 });
+      if (!cBld.ok) return failStep(500, "Custom build command failed", cBld.output);
+      if (cBld.output) logs.push(cBld.output);
+    }
+
+    if (!customStart.empty && customStart.ok) {
+      ensureEnvFromExample();
+      logs.push(`[override] Using custom start command: ${customStart.raw}`);
+      pm2Args = [
+        "start",
+        customStart.bin,
+        "--name",
+        cfg.name,
+        "--cwd",
+        appDir,
+        ...(customStart.args.length ? ["--", ...customStart.args] : []),
+      ];
+    } else if (detectedStack === "node-backend") {
       ensureEnvFromExample();
       const pkgPath = path.join(appDir, "package.json");
       let pkg = null;
@@ -1191,11 +1436,13 @@ async function executeDeploy(body) {
               : ["install", "--omit=dev", "--no-audit", "--no-fund"]
             : ["install"];
 
-        const instRes = runStep(pm, installArgs, { cwd: appDir, timeout: 240000 });
-        if (!instRes.ok) return failStep(500, `${pm} install failed`, instRes.output);
-        logs.push(`${pm} install completed`);
+        if (customInstall.empty) {
+          const instRes = runStep(pm, installArgs, { cwd: appDir, timeout: 240000 });
+          if (!instRes.ok) return failStep(500, `${pm} install failed`, instRes.output);
+          logs.push(`${pm} install completed`);
+        }
 
-        if (needsBuild) {
+        if (needsBuild && customBuild.empty) {
           const bldRes = runStep(pm, ["run", "build"], { cwd: appDir, timeout: 240000 });
           if (!bldRes.ok) return failStep(500, `${pm} run build failed`, bldRes.output);
           logs.push(`${pm} run build completed`);
@@ -1227,18 +1474,26 @@ async function executeDeploy(body) {
           // ignore
         }
       }
-      let staticRoot = detectStaticRoot(appDir);
-      if (!staticRoot && pkg?.scripts?.build) {
+      let staticRoot =
+        cfg.outputDir && fs.existsSync(path.join(appDir, cfg.outputDir, "index.html"))
+          ? cfg.outputDir
+          : detectStaticRoot(appDir);
+      if (!staticRoot && pkg?.scripts?.build && customBuild.empty) {
         const pm = detectNodePackageManager(appDir);
-        const inst = runStep(pm, pm === "npm" ? ["install", "--no-audit", "--no-fund"] : ["install"], {
-          cwd: appDir,
-          timeout: 240000,
-        });
-        if (!inst.ok) return failStep(500, `Frontend ${pm} install failed`, inst.output);
+        if (customInstall.empty) {
+          const inst = runStep(pm, pm === "npm" ? ["install", "--no-audit", "--no-fund"] : ["install"], {
+            cwd: appDir,
+            timeout: 240000,
+          });
+          if (!inst.ok) return failStep(500, `Frontend ${pm} install failed`, inst.output);
+        }
         const bld = runStep(pm, ["run", "build"], { cwd: appDir, timeout: 240000 });
         if (!bld.ok) return failStep(500, "Frontend build failed", bld.output);
         logs.push("Frontend build completed");
-        staticRoot = detectStaticRoot(appDir);
+        staticRoot =
+          cfg.outputDir && fs.existsSync(path.join(appDir, cfg.outputDir, "index.html"))
+            ? cfg.outputDir
+            : detectStaticRoot(appDir);
       }
       if (!staticRoot) {
         return failStep(400, "No index.html found in dist/, build/, public/, or root directory");
@@ -1484,8 +1739,9 @@ async function executeDeploy(body) {
     logs.push(startRes.output);
     runStep("pm2", ["save"], { timeout: 10000 });
 
-    logs.push(`[5/6] Verifying live HTTP health on http://127.0.0.1:${assignedPort}...`);
-    healthReport = await verifyLocalHttp(assignedPort, { maxAttempts: 16, intervalMs: 600 });
+    const healthPath = cfg.healthPath || "/";
+    logs.push(`[5/6] Verifying live HTTP health on http://127.0.0.1:${assignedPort}${healthPath}...`);
+    healthReport = await verifyLocalHttp(assignedPort, { maxAttempts: 16, intervalMs: 600, pathname: healthPath });
     if (healthReport.reachable) {
       logs.push(
         `[health] HTTP ${healthReport.http_status} in ${healthReport.latency_ms}ms` +
@@ -1497,9 +1753,10 @@ async function executeDeploy(body) {
       if (errTail.output) logs.push(errTail.output);
     }
 
-    const tunnelRes = cfg.skipTunnel
-      ? { ok: false, publicUrl: null }
-      : exposeAppTunnel(cfg.name, assignedPort, logs);
+    const tunnelRes =
+      cfg.skipTunnel || cfg.autoExpose === false
+        ? { ok: false, publicUrl: null }
+        : exposeAppTunnel(cfg.name, assignedPort, logs);
 
     const finalStatus = healthReport.reachable && healthReport.http_status < 500 ? "ready" : "degraded";
     logs.push(`[6/6] Deploy complete (${finalStatus}). Local URL: http://127.0.0.1:${assignedPort}`);
@@ -1563,6 +1820,8 @@ module.exports = {
   detectStack,
   listDeployedApps,
   getAppDetail,
+  getAppPreview,
+  parseSafeCommand,
   updateAppConfig,
   redeployApp,
   runAppAction,

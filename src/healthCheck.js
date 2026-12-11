@@ -28,6 +28,7 @@ function probeOnce(port, pathname = "/", timeoutMs = 3000) {
             reachable: true,
             status: res.statusCode || 0,
             latency_ms: Date.now() - start,
+            headers: res.headers || {},
             body: Buffer.concat(chunks).toString("utf8"),
           });
         });
@@ -35,12 +36,88 @@ function probeOnce(port, pathname = "/", timeoutMs = 3000) {
     );
     req.on("timeout", () => {
       req.destroy();
-      resolve({ reachable: false, status: 0, latency_ms: Date.now() - start, body: "" });
+      resolve({ reachable: false, status: 0, latency_ms: Date.now() - start, headers: {}, body: "" });
     });
     req.on("error", () => {
-      resolve({ reachable: false, status: 0, latency_ms: Date.now() - start, body: "" });
+      resolve({ reachable: false, status: 0, latency_ms: Date.now() - start, headers: {}, body: "" });
     });
   });
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parsePreviewMeta(headers = {}, body = "") {
+  const ct = String(headers["content-type"] || "").toLowerCase();
+  const sample = String(body || "");
+  const isHtml = ct.includes("text/html") || /<!doctype html|<html\b/i.test(sample.slice(0, 400));
+
+  const xfo = String(headers["x-frame-options"] || "").toLowerCase();
+  const csp = String(headers["content-security-policy"] || "").toLowerCase();
+  const cspBlocksFrame = /frame-ancestors\s+[^;]*(?:'none'|'self')/.test(csp);
+  const frameAllowed = !(xfo.includes("deny") || xfo.includes("sameorigin") || cspBlocksFrame);
+
+  let title = "";
+  let description = "";
+  if (isHtml) {
+    const titleMatch = sample.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (titleMatch) title = decodeHtmlEntities(titleMatch[1]).slice(0, 140);
+    const descMatch =
+      sample.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) ||
+      sample.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
+    if (descMatch) description = decodeHtmlEntities(descMatch[1]).slice(0, 220);
+  }
+
+  let snippet = "";
+  if (!isHtml) {
+    snippet = sample.trim().slice(0, 280);
+  }
+
+  return {
+    content_type: ct.split(";")[0] || "unknown",
+    is_html: isHtml,
+    frame_allowed: frameAllowed,
+    title,
+    description,
+    snippet,
+  };
+}
+
+async function probeAppPreview(port, pathname = "/") {
+  const probe = await probeOnce(port, pathname, 4000);
+  if (!probe.reachable) {
+    return {
+      reachable: false,
+      http_status: 0,
+      latency_ms: probe.latency_ms,
+      content_type: "",
+      is_html: false,
+      frame_allowed: false,
+      title: "",
+      description: "",
+      snippet: "",
+      warnings: [`Service is not reachable on http://127.0.0.1:${port}${pathname}`],
+      checked_at: new Date().toISOString(),
+    };
+  }
+  const meta = parsePreviewMeta(probe.headers, probe.body);
+  const warnings = inspectResponseBody(probe.status, probe.body);
+  return {
+    reachable: true,
+    http_status: probe.status,
+    latency_ms: probe.latency_ms,
+    ...meta,
+    warnings,
+    checked_at: new Date().toISOString(),
+  };
 }
 
 function inspectResponseBody(status, body) {
@@ -70,11 +147,12 @@ function inspectResponseBody(status, body) {
 async function verifyLocalHttp(port, opts = {}) {
   const maxAttempts = opts.maxAttempts ?? 16;
   const intervalMs = opts.intervalMs ?? 600;
+  const pathname = opts.pathname || "/";
   let last = { reachable: false, status: 0, latency_ms: 0, body: "" };
 
   for (let i = 0; i < maxAttempts; i++) {
     // eslint-disable-next-line no-await-in-loop
-    last = await probeOnce(port, "/");
+    last = await probeOnce(port, pathname);
     if (last.reachable) {
       const warnings = inspectResponseBody(last.status, last.body);
       return {
@@ -95,7 +173,7 @@ async function verifyLocalHttp(port, opts = {}) {
     reachable: false,
     http_status: 0,
     latency_ms: last.latency_ms,
-    warnings: [`Service did not respond on http://127.0.0.1:${port} within ${Math.round((maxAttempts * intervalMs) / 1000)}s`],
+    warnings: [`Service did not respond on http://127.0.0.1:${port}${pathname} within ${Math.round((maxAttempts * intervalMs) / 1000)}s`],
     checked_at: new Date().toISOString(),
   };
 }
@@ -103,5 +181,7 @@ async function verifyLocalHttp(port, opts = {}) {
 module.exports = {
   probeOnce,
   inspectResponseBody,
+  parsePreviewMeta,
+  probeAppPreview,
   verifyLocalHttp,
 };

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import type { DeployedApp, DeployResponse, LogsResponse, ProjectDetail } from "../types";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import type { DeployedApp, DeployResponse, LogsResponse, PreviewInfo, ProjectDetail } from "../types";
+import { LiveSitePreview } from "./LiveSitePreview";
+import { EnvEditor } from "./EnvEditor";
 
 interface ManagePanelProps {
   apps: DeployedApp[];
@@ -13,6 +15,7 @@ interface ManagePanelProps {
 }
 
 type ProjectSubTab = "overview" | "deployments" | "logs" | "settings";
+type SettingsSection = "general" | "build" | "env" | "domains" | "git" | "danger";
 
 function stripAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex
@@ -46,9 +49,13 @@ export function ManagePanel({
 }: ManagePanelProps) {
   const [search, setSearch] = useState("");
   const [subTab, setSubTab] = useState<ProjectSubTab>("overview");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+
+  const [preview, setPreview] = useState<PreviewInfo | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   const [actionBusy, setActionBusy] = useState(false);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
@@ -61,7 +68,8 @@ export function ManagePanel({
   const [logSource, setLogSource] = useState("");
   const [logLoading, setLogLoading] = useState(false);
 
-  // Settings sub-tab form state
+  // Full Vercel-style Settings form state
+  const [cfgDescription, setCfgDescription] = useState("");
   const [cfgTarget, setCfgTarget] = useState("auto");
   const [cfgStack, setCfgStack] = useState("auto");
   const [cfgPort, setCfgPort] = useState("");
@@ -69,8 +77,15 @@ export function ManagePanel({
   const [cfgBranch, setCfgBranch] = useState("main");
   const [cfgSubdir, setCfgSubdir] = useState("");
   const [cfgEntry, setCfgEntry] = useState("");
+  const [cfgInstallCmd, setCfgInstallCmd] = useState("");
+  const [cfgBuildCmd, setCfgBuildCmd] = useState("");
+  const [cfgOutputDir, setCfgOutputDir] = useState("");
+  const [cfgStartCmd, setCfgStartCmd] = useState("");
+  const [cfgHealthPath, setCfgHealthPath] = useState("/");
+  const [cfgAutoExpose, setCfgAutoExpose] = useState(true);
   const [cfgEnvText, setCfgEnvText] = useState("");
   const [savingCfg, setSavingCfg] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState("");
 
   const loadDetail = useCallback(
     async (name: string) => {
@@ -89,6 +104,7 @@ export function ManagePanel({
         }
         const p = data.project;
         setDetail(p);
+        setCfgDescription(p.description || "");
         setCfgTarget(p.target || "auto");
         setCfgStack(p.stack || p.mode || "auto");
         setCfgPort(p.port ? String(p.port) : "");
@@ -96,6 +112,12 @@ export function ManagePanel({
         setCfgBranch(p.branch || "main");
         setCfgSubdir(p.subdir || "");
         setCfgEntry(p.entry || "");
+        setCfgInstallCmd(p.install_cmd || "");
+        setCfgBuildCmd(p.build_cmd || "");
+        setCfgOutputDir(p.output_dir || "");
+        setCfgStartCmd(p.start_cmd || "");
+        setCfgHealthPath(p.health_path || "/");
+        setCfgAutoExpose(p.auto_expose !== undefined ? Boolean(p.auto_expose) : true);
         if (p.env_text !== null) setCfgEnvText(p.env_text);
       } catch (err) {
         setDetailError(err instanceof Error ? err.message : "Failed to load project");
@@ -105,6 +127,23 @@ export function ManagePanel({
     },
     [token]
   );
+
+  const loadPreview = useCallback(async (name: string) => {
+    setPreviewLoading(true);
+    try {
+      const res = await fetch(`/api/apps/${encodeURIComponent(name)}/preview`, {
+        cache: "no-store",
+      });
+      const data = (await res.json()) as { ok?: boolean; preview?: PreviewInfo };
+      if (res.ok && data.preview) {
+        setPreview(data.preview);
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setPreviewLoading(false);
+    }
+  }, []);
 
   const loadLogs = useCallback(async (name: string, lines: string) => {
     setLogLoading(true);
@@ -127,12 +166,16 @@ export function ManagePanel({
     if (selectedProject) {
       setActionMsg(null);
       setRedeployResult(null);
+      setDeleteConfirm("");
+      setPreview(null);
       void loadDetail(selectedProject);
+      void loadPreview(selectedProject);
       void loadLogs(selectedProject, logLines);
     } else {
       setDetail(null);
+      setPreview(null);
     }
-  }, [selectedProject, loadDetail, loadLogs, logLines]);
+  }, [selectedProject, loadDetail, loadPreview, loadLogs, logLines]);
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -166,7 +209,10 @@ export function ManagePanel({
       setActionMsg(`Executed '${action}' on ${selectedProject}.`);
       onRefresh();
       window.setTimeout(() => {
-        if (selectedProject) void loadDetail(selectedProject);
+        if (selectedProject) {
+          void loadDetail(selectedProject);
+          void loadPreview(selectedProject);
+        }
       }, 900);
     } catch (err) {
       setActionMsg(`Action failed: ${err instanceof Error ? err.message : "Error"}`);
@@ -193,6 +239,7 @@ export function ManagePanel({
       setActionMsg(`Public URL active: ${data.public_url}`);
       onRefresh();
       void loadDetail(selectedProject);
+      void loadPreview(selectedProject);
     } catch (err) {
       setActionMsg(`Expose failed: ${err instanceof Error ? err.message : "Error"}`);
     } finally {
@@ -224,6 +271,7 @@ export function ManagePanel({
         if (data.token_consumed) onTokenConsumed();
         onRefresh();
         void loadDetail(selectedProject);
+        void loadPreview(selectedProject);
         void loadLogs(selectedProject, logLines);
       }
     } catch (err) {
@@ -236,8 +284,11 @@ export function ManagePanel({
     }
   };
 
-  const handleSaveConfig = async (e: FormEvent, alsoRedeploy = false) => {
-    e.preventDefault();
+  const handleSaveConfig = async (
+    e?: FormEvent,
+    followUp: "none" | "restart" | "redeploy" = "none"
+  ) => {
+    if (e) e.preventDefault();
     if (!selectedProject) return;
     if (!token) {
       onOpenToken();
@@ -253,6 +304,7 @@ export function ManagePanel({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
+          description: cfgDescription.trim(),
           target: cfgTarget,
           stack: cfgStack,
           port: cfgPort.trim() || "auto",
@@ -260,6 +312,12 @@ export function ManagePanel({
           branch: cfgBranch.trim(),
           subdir: cfgSubdir.trim(),
           entry: cfgEntry.trim(),
+          installCmd: cfgInstallCmd.trim(),
+          buildCmd: cfgBuildCmd.trim(),
+          outputDir: cfgOutputDir.trim(),
+          startCmd: cfgStartCmd.trim(),
+          healthPath: cfgHealthPath.trim() || "/",
+          autoExpose: cfgAutoExpose,
           envText: detail?.env_text !== null ? cfgEnvText : undefined,
         }),
       });
@@ -268,7 +326,9 @@ export function ManagePanel({
       setActionMsg("Configuration saved.");
       await loadDetail(selectedProject);
       onRefresh();
-      if (alsoRedeploy) {
+      if (followUp === "restart") {
+        await handlePm2Action("restart");
+      } else if (followUp === "redeploy") {
         await handleRedeploy();
       }
     } catch (err) {
@@ -284,7 +344,8 @@ export function ManagePanel({
       onOpenToken();
       return;
     }
-    if (!window.confirm(`Permanently delete ~/apps/${selectedProject} and remove it from PM2?`)) {
+    if (deleteConfirm.trim() !== selectedProject) {
+      setActionMsg(`Type '${selectedProject}' exactly to confirm permanent deletion.`);
       return;
     }
     setActionBusy(true);
@@ -304,6 +365,98 @@ export function ManagePanel({
     }
   };
 
+  const proj = detail || apps.find((a) => a.name === selectedProject) || null;
+
+  // Compute actionable Vercel-style Recommendations dynamically from live state
+  const recommendations = useMemo(() => {
+    if (!proj) return [];
+    const items: {
+      id: string;
+      severity: "ok" | "warn" | "info";
+      title: string;
+      desc: string;
+      ctaLabel?: string;
+      onClick?: () => void;
+    }[] = [];
+
+    const activeWarnings = preview?.warnings?.length
+      ? preview.warnings
+      : proj.health_check?.warnings || [];
+
+    if (activeWarnings.length > 0) {
+      items.push({
+        id: "health-warn",
+        severity: "warn",
+        title: "Runtime Health Warning",
+        desc: activeWarnings[0],
+        ctaLabel: "Open Logs",
+        onClick: () => setSubTab("logs"),
+      });
+    } else if (preview?.reachable) {
+      items.push({
+        id: "health-ok",
+        severity: "ok",
+        title: `Live Probe Healthy (HTTP ${preview.http_status})`,
+        desc: `Responded in ${preview.latency_ms}ms (${preview.content_type || "ok"}) with zero leaked errors.`,
+      });
+    }
+
+    if (!proj.public_url && detail?.expose_cmd) {
+      items.push({
+        id: "expose",
+        severity: "info",
+        title: "Expose Public Tunnel Domain",
+        desc: "Create a free HTTPS Cloudflare Tunnel URL for browser preview and public access.",
+        ctaLabel: "Expose",
+        onClick: () => void handleExposeTunnel(),
+      });
+    }
+
+    if (!proj.protected && !proj.repo_url) {
+      items.push({
+        id: "git",
+        severity: "info",
+        title: "Connect Git Repository",
+        desc: "Add a GitHub repo URL to enable one-click Redeploy from this dashboard.",
+        ctaLabel: "Configure Git",
+        onClick: () => {
+          setSubTab("settings");
+          setSettingsSection("git");
+        },
+      });
+    }
+
+    if (!proj.protected && detail?.env_text && /^APP_DEBUG=true\b/m.test(detail.env_text)) {
+      items.push({
+        id: "debug-env",
+        severity: "warn",
+        title: "Disable APP_DEBUG in Production",
+        desc: "APP_DEBUG=true is active in .env. Switch to APP_DEBUG=false to prevent stack trace leaks.",
+        ctaLabel: "Edit .env",
+        onClick: () => {
+          setSubTab("settings");
+          setSettingsSection("env");
+        },
+      });
+    }
+
+    if (!proj.protected && !proj.install_cmd && !proj.build_cmd && !proj.start_cmd) {
+      items.push({
+        id: "overrides",
+        severity: "info",
+        title: "Build & Start Overrides",
+        desc: "Customize Install, Build, Output Directory, Start Command, or Health Check Path anytime.",
+        ctaLabel: "Build Settings",
+        onClick: () => {
+          setSubTab("settings");
+          setSettingsSection("build");
+        },
+      });
+    }
+
+    return items.slice(0, 4);
+  }, [proj, preview, detail]);
+
   // 1. Project List View
   if (!selectedProject) {
     const filtered = apps.filter((a) =>
@@ -318,7 +471,7 @@ export function ManagePanel({
               Projects
             </h2>
             <p className="nd-sub">
-              Click any project to open its Overview, Deployments, Logs, and Settings.
+              Click any project to open its Live Preview, Overview, Deployments, Logs, and Settings.
             </p>
           </div>
           <div className="manage-toolbar-actions">
@@ -356,6 +509,7 @@ export function ManagePanel({
                   className="nd-card project-card"
                   onClick={() => {
                     setSubTab("overview");
+                    setSettingsSection("general");
                     onSelectProject(app.name);
                   }}
                 >
@@ -394,7 +548,6 @@ export function ManagePanel({
   }
 
   // 2. Vercel-Style Project Overview & Management Shell
-  const proj = detail || apps.find((a) => a.name === selectedProject) || null;
   const effectiveStatus =
     proj?.pm2_status === "online" ? "Ready" : proj?.status === "failed" ? "Failed" : proj?.pm2_status || "Unknown";
   const badgeCls = statusBadgeClass(proj?.pm2_status === "online" ? "ready" : proj?.status || proj?.pm2_status);
@@ -445,7 +598,7 @@ export function ManagePanel({
               rel="noopener noreferrer"
               className="btn btn-live btn-sm"
             >
-              Visit
+              Visit ↗
             </a>
           )}
         </div>
@@ -485,73 +638,71 @@ export function ManagePanel({
                   <div>
                     <h3 className="nd-section-heading">Production Deployment</h3>
                     <p className="nd-sub">
-                      {proj.protected
+                      {proj.description
+                        ? proj.description
+                        : proj.protected
                         ? "Protected Ratel Cell core service"
                         : `Managed app at ~/apps/${proj.name}`}
                     </p>
                   </div>
                   <div className="row-btns">
                     {!proj.protected && proj.name !== "tunnel-manager" && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={actionBusy}
-                          onClick={() => void handlePm2Action(proj.pm2_status === "online" ? "stop" : "start")}
-                        >
-                          {proj.pm2_status === "online" ? "Stop" : "Start"}
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={actionBusy}
+                        onClick={() => void handlePm2Action(proj.pm2_status === "online" ? "stop" : "start")}
+                      >
+                        {proj.pm2_status === "online" ? "Stop" : "Start"}
+                      </button>
                     )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setSubTab("settings");
+                        setSettingsSection("general");
+                      }}
+                    >
+                      Settings
+                    </button>
                   </div>
                 </div>
 
                 <div className="vc-prod-grid">
-                  <div className="vc-preview-card">
-                    <div className="vc-preview-header">
-                      <span className="mono">{proj.name}</span>
-                      <span className={`status-badge ${badgeCls}`}>
-                        <span className="status-dot" aria-hidden="true" />
-                        {effectiveStatus}
-                      </span>
-                    </div>
-                    <div className="vc-preview-stats">
-                      <div>
-                        <span className="vc-meta-k">Stack</span>
-                        <strong className="mono">{proj.stack || proj.mode}</strong>
-                      </div>
-                      <div>
-                        <span className="vc-meta-k">Port</span>
-                        <strong className="mono">{proj.port ? `:${proj.port}` : "N/A"}</strong>
-                      </div>
-                      <div>
-                        <span className="vc-meta-k">CPU / RAM</span>
-                        <strong className="mono">
-                          {proj.cpu ?? 0}% / {proj.mem_mb} MB
-                        </strong>
-                      </div>
-                      <div>
-                        <span className="vc-meta-k">PID / Restarts</span>
-                        <strong className="mono">
-                          {proj.pid || "-"} / {proj.restarts ?? 0}
-                        </strong>
-                      </div>
-                    </div>
-                  </div>
+                  <LiveSitePreview
+                    project={proj}
+                    preview={preview}
+                    previewLoading={previewLoading}
+                    onReloadPreview={() => void loadPreview(proj.name)}
+                    onExposeTunnel={() => void handleExposeTunnel()}
+                    onStartService={() => void handlePm2Action("start")}
+                    canExpose={Boolean(detail?.expose_cmd)}
+                    actionBusy={actionBusy}
+                  />
 
                   <div className="vc-meta-list">
                     <div className="vc-meta-block">
                       <span className="vc-meta-k">Local Endpoint</span>
                       <div className="vc-meta-val mono">
-                        {proj.port ? `http://127.0.0.1:${proj.port}` : "No HTTP port configured"}
+                        {proj.port
+                          ? `http://127.0.0.1:${proj.port}${proj.health_path && proj.health_path !== "/" ? proj.health_path : ""}`
+                          : "No HTTP port configured"}
                       </div>
                     </div>
 
                     <div className="vc-meta-block">
-                      <span className="vc-meta-k">Public Domain / Tunnel</span>
+                      <span className="vc-meta-k">Domains &amp; Public Tunnel</span>
                       {proj.public_url ? (
                         <div className="row-btns">
-                          <span className="vc-meta-val mono">{proj.public_url}</span>
+                          <a
+                            href={proj.public_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="vc-meta-val mono footer-link"
+                          >
+                            {proj.public_url}
+                          </a>
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
@@ -585,10 +736,12 @@ export function ManagePanel({
 
                     <div className="vc-meta-row-2">
                       <div className="vc-meta-block">
-                        <span className="vc-meta-k">Status &amp; Health</span>
+                        <span className="vc-meta-k">Status &amp; Live Probe</span>
                         <div className="vc-meta-val mono">
                           {effectiveStatus}
-                          {proj.health_check?.reachable
+                          {preview?.reachable
+                            ? ` (HTTP ${preview.http_status}, ${preview.latency_ms}ms)`
+                            : proj.health_check?.reachable
                             ? ` (HTTP ${proj.health_check.http_status}, ${proj.health_check.latency_ms}ms)`
                             : ""}
                         </div>
@@ -604,7 +757,18 @@ export function ManagePanel({
                     <div className="vc-meta-block">
                       <span className="vc-meta-k">Source</span>
                       <div className="vc-meta-val mono">
-                        {proj.repo_url ? `${proj.repo_url} (${proj.branch || "main"})` : `Source: ${proj.source}`}
+                        {proj.repo_url && /^https?:\/\//i.test(proj.repo_url) ? (
+                          <a
+                            href={proj.repo_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="footer-link"
+                          >
+                            {proj.repo_url.replace(/^https?:\/\/github\.com\//i, "")} ({proj.branch || "main"})
+                          </a>
+                        ) : (
+                          `Source: ${proj.source}`
+                        )}
                       </div>
                       {(proj.commit_hash || proj.commit_message) && (
                         <div className="nd-sub mono">
@@ -613,6 +777,18 @@ export function ManagePanel({
                         </div>
                       )}
                     </div>
+
+                    {(proj.install_cmd || proj.build_cmd || proj.start_cmd || proj.output_dir) && (
+                      <div className="vc-meta-block">
+                        <span className="vc-meta-k">Active Overrides</span>
+                        <div className="row-btns">
+                          {proj.install_cmd && <span className="pill-mini pill-user mono">Install</span>}
+                          {proj.build_cmd && <span className="pill-mini pill-user mono">Build</span>}
+                          {proj.output_dir && <span className="pill-mini pill-user mono">Out: {proj.output_dir}</span>}
+                          {proj.start_cmd && <span className="pill-mini pill-user mono">Start</span>}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -625,13 +801,51 @@ export function ManagePanel({
                 )}
               </section>
 
+              {recommendations.length > 0 && (
+                <section className="nd-card">
+                  <div className="panel-head-row">
+                    <div>
+                      <h3 className="nd-section-heading">Recommendations &amp; Checks</h3>
+                      <p className="nd-sub">Live diagnostics and configuration shortcuts for {proj.name}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={previewLoading}
+                      onClick={() => void loadPreview(proj.name)}
+                    >
+                      {previewLoading ? "Checking..." : "Re-check Health"}
+                    </button>
+                  </div>
+                  <div className="vc-rec-grid">
+                    {recommendations.map((rec) => (
+                      <div key={rec.id} className={`vc-rec-card vc-rec-${rec.severity}`}>
+                        <div className="vc-rec-body">
+                          <strong>{rec.title}</strong>
+                          <p className="nd-sub">{rec.desc}</p>
+                        </div>
+                        {rec.ctaLabel && rec.onClick && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={rec.onClick}
+                          >
+                            {rec.ctaLabel}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {redeployResult && (
                 <div className={`nd-card deploy-result ${redeployResult.ok ? "res-ok" : "res-err"}`}>
                   <strong>
                     {redeployResult.ok ? "Redeploy Succeeded" : `Redeploy Failed: ${redeployResult.error}`}
                   </strong>
                   {redeployResult.logs && (
-                    <pre className="log-output">{redeployResult.logs.join("\n")}</pre>
+                    <pre className="log-output">{stripAnsi(redeployResult.logs.join("\n"))}</pre>
                   )}
                 </div>
               )}
@@ -728,7 +942,7 @@ export function ManagePanel({
                 </div>
               </div>
               <pre className="log-output" tabIndex={0}>
-                {logContent}
+                {stripAnsi(logContent)}
               </pre>
             </section>
           ) : (
@@ -737,7 +951,7 @@ export function ManagePanel({
                 <div>
                   <h3 className="nd-section-heading">Project Settings</h3>
                   <p className="nd-sub">
-                    Configure runtime, port, repository, and environment variables for {selectedProject}.
+                    Full project configuration for <span className="mono">{selectedProject}</span> (Root Token required to save).
                   </p>
                 </div>
               </div>
@@ -747,167 +961,473 @@ export function ManagePanel({
                   Core Ratel Cell service settings are locked to protect server stability.
                 </div>
               ) : (
-                <form className="deploy-form" onSubmit={(e) => void handleSaveConfig(e, false)}>
+                <div className="vc-settings-wrap">
                   {!token && (
                     <div className="nd-notice-warn">
-                      <span>Unlock your Monitor Token to save settings or edit .env variables.</span>
+                      <span>Unlock your <strong>Root Token</strong> to save settings, edit .env secrets, or manage tunnels.</span>
                       <button type="button" className="btn btn-primary btn-sm" onClick={onOpenToken}>
                         Enter Token
                       </button>
                     </div>
                   )}
 
-                  <div className="field-group">
-                    <span className="field-label">Deploy Target</span>
-                    <div className="seg-group seg-group-3">
-                      {(["auto", "backend", "frontend"] as const).map((t) => (
-                        <button
-                          key={t}
-                          type="button"
-                          className={`seg-btn ${cfgTarget === t ? "seg-active" : ""}`}
-                          onClick={() => setCfgTarget(t)}
-                        >
-                          {t === "auto" ? "Auto" : t === "backend" ? "Backend (BE)" : "Frontend (FE)"}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="form-row-3">
-                    <div className="field-group">
-                      <label htmlFor="cfg-stack" className="field-label">
-                        Runtime Stack
-                      </label>
-                      <select
-                        id="cfg-stack"
-                        className="select"
-                        value={cfgStack}
-                        onChange={(e) => setCfgStack(e.target.value)}
-                      >
-                        <option value="auto">Auto-detect</option>
-                        <option value="node-backend">Node.js Backend</option>
-                        <option value="node-frontend">Static / Vite Frontend</option>
-                        <option value="python">Python</option>
-                        <option value="go">Go</option>
-                        <option value="rust">Rust</option>
-                        <option value="php">PHP</option>
-                      </select>
-                    </div>
-
-                    <div className="field-group">
-                      <label htmlFor="cfg-port" className="field-label">
-                        Port (blank = Auto)
-                      </label>
-                      <input
-                        id="cfg-port"
-                        type="number"
-                        className="input"
-                        min={1025}
-                        max={65535}
-                        value={cfgPort}
-                        onChange={(e) => setCfgPort(e.target.value)}
-                      />
-                    </div>
-
-                    <div className="field-group">
-                      <label htmlFor="cfg-entry" className="field-label">
-                        Entry File
-                      </label>
-                      <input
-                        id="cfg-entry"
-                        type="text"
-                        className="input"
-                        placeholder="Auto"
-                        value={cfgEntry}
-                        onChange={(e) => setCfgEntry(e.target.value)}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="form-row-3">
-                    <div className="field-group">
-                      <label htmlFor="cfg-repo" className="field-label">
-                        GitHub Repo URL
-                      </label>
-                      <input
-                        id="cfg-repo"
-                        type="url"
-                        className="input"
-                        value={cfgRepoUrl}
-                        onChange={(e) => setCfgRepoUrl(e.target.value)}
-                      />
-                    </div>
-
-                    <div className="field-group">
-                      <label htmlFor="cfg-branch" className="field-label">
-                        Branch
-                      </label>
-                      <input
-                        id="cfg-branch"
-                        type="text"
-                        className="input"
-                        value={cfgBranch}
-                        onChange={(e) => setCfgBranch(e.target.value)}
-                      />
-                    </div>
-
-                    <div className="field-group">
-                      <label htmlFor="cfg-subdir" className="field-label">
-                        Subdirectory
-                      </label>
-                      <input
-                        id="cfg-subdir"
-                        type="text"
-                        className="input"
-                        value={cfgSubdir}
-                        onChange={(e) => setCfgSubdir(e.target.value)}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="field-group">
-                    <label htmlFor="cfg-env" className="field-label">
-                      Environment Variables (.env){detail?.env_text === null ? " - Unlock Root Token to view/edit" : ""}
-                    </label>
-                    <textarea
-                      id="cfg-env"
-                      className="textarea"
-                      rows={5}
-                      disabled={detail?.env_text === null}
-                      placeholder="KEY=VALUE"
-                      value={cfgEnvText}
-                      onChange={(e) => setCfgEnvText(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="row-btns">
-                    <button
-                      type="submit"
-                      className="btn btn-primary btn-sm"
-                      disabled={savingCfg || !token}
-                    >
-                      {savingCfg ? "Saving..." : "Save Settings"}
-                    </button>
-                    {cfgRepoUrl && (
+                  <div className="vc-settings-tabs" role="tablist" aria-label="Settings sections">
+                    {(
+                      [
+                        ["general", "General"],
+                        ["build", "Build & Deployment"],
+                        ["env", "Environment Variables"],
+                        ["domains", "Domains & Tunnel"],
+                        ["git", "Git"],
+                        ["danger", "Danger Zone"],
+                      ] as [SettingsSection, string][]
+                    ).map(([secKey, secLabel]) => (
                       <button
+                        key={secKey}
                         type="button"
-                        className="btn btn-live btn-sm"
-                        disabled={savingCfg || actionBusy || !token}
-                        onClick={(e) => void handleSaveConfig(e, true)}
+                        role="tab"
+                        aria-selected={settingsSection === secKey}
+                        className={`vc-stab ${settingsSection === secKey ? "vc-stab-active" : ""} ${
+                          secKey === "danger" ? "vc-stab-danger" : ""
+                        }`}
+                        onClick={() => setSettingsSection(secKey)}
                       >
-                        Save &amp; Redeploy
+                        {secLabel}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      disabled={actionBusy || !token}
-                      onClick={() => void handleDeleteProject()}
-                    >
-                      Delete Project
-                    </button>
+                    ))}
                   </div>
-                </form>
+
+                  {settingsSection === "general" && (
+                    <form className="deploy-form" onSubmit={(e) => void handleSaveConfig(e, "none")}>
+                      <div className="form-row-2">
+                        <div className="field-group">
+                          <label htmlFor="cfg-name" className="field-label">
+                            Project Slug
+                          </label>
+                          <input
+                            id="cfg-name"
+                            type="text"
+                            className="input mono"
+                            value={selectedProject}
+                            disabled
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="cfg-path" className="field-label">
+                            Server Directory
+                          </label>
+                          <input
+                            id="cfg-path"
+                            type="text"
+                            className="input mono"
+                            value={`~/apps/${selectedProject}`}
+                            disabled
+                          />
+                        </div>
+                      </div>
+
+                      <div className="field-group">
+                        <label htmlFor="cfg-desc" className="field-label">
+                          Description / Notes (optional)
+                        </label>
+                        <input
+                          id="cfg-desc"
+                          type="text"
+                          className="input"
+                          maxLength={240}
+                          placeholder="Short description of this service..."
+                          value={cfgDescription}
+                          onChange={(e) => setCfgDescription(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="field-group">
+                        <span className="field-label">Deploy Target</span>
+                        <div className="seg-group seg-group-3">
+                          {(["auto", "backend", "frontend"] as const).map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              className={`seg-btn ${cfgTarget === t ? "seg-active" : ""}`}
+                              onClick={() => setCfgTarget(t)}
+                            >
+                              {t === "auto" ? "Auto" : t === "backend" ? "Backend (BE)" : "Frontend (FE)"}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="field-group">
+                        <label htmlFor="cfg-stack" className="field-label">
+                          Framework / Runtime Preset
+                        </label>
+                        <select
+                          id="cfg-stack"
+                          className="select"
+                          value={cfgStack}
+                          onChange={(e) => setCfgStack(e.target.value)}
+                        >
+                          <option value="auto">Auto-detect</option>
+                          <option value="node-backend">Node.js Backend / Next.js SSR</option>
+                          <option value="node-frontend">Static / Vite / React Frontend</option>
+                          <option value="python">Python (Django / FastAPI / Flask)</option>
+                          <option value="php">PHP / Laravel</option>
+                          <option value="go">Go</option>
+                          <option value="rust">Rust</option>
+                        </select>
+                      </div>
+
+                      <div className="row-btns">
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                          {savingCfg ? "Saving..." : "Save General"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {settingsSection === "build" && (
+                    <form className="deploy-form" onSubmit={(e) => void handleSaveConfig(e, "none")}>
+                      <p className="nd-sub">
+                        All overrides are optional. Leave blank to let Ratel Cell auto-detect and build automatically.
+                        Shell chaining operators (<code>;</code>, <code>&amp;&amp;</code>, <code>|</code>) are blocked for security.
+                      </p>
+
+                      <div className="form-row-2">
+                        <div className="field-group">
+                          <label htmlFor="cfg-subdir" className="field-label">
+                            Root Directory
+                          </label>
+                          <input
+                            id="cfg-subdir"
+                            type="text"
+                            className="input mono"
+                            placeholder="Auto (e.g. backend or frontend)"
+                            value={cfgSubdir}
+                            onChange={(e) => setCfgSubdir(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="cfg-outdir" className="field-label">
+                            Output Directory (Frontend)
+                          </label>
+                          <input
+                            id="cfg-outdir"
+                            type="text"
+                            className="input mono"
+                            placeholder="Auto (dist / build / public)"
+                            value={cfgOutputDir}
+                            onChange={(e) => setCfgOutputDir(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-row-2">
+                        <div className="field-group">
+                          <label htmlFor="cfg-install-cmd" className="field-label">
+                            Install Command Override
+                          </label>
+                          <input
+                            id="cfg-install-cmd"
+                            type="text"
+                            className="input mono"
+                            placeholder="Auto (e.g. npm ci)"
+                            value={cfgInstallCmd}
+                            onChange={(e) => setCfgInstallCmd(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="cfg-build-cmd" className="field-label">
+                            Build Command Override
+                          </label>
+                          <input
+                            id="cfg-build-cmd"
+                            type="text"
+                            className="input mono"
+                            placeholder="Auto (e.g. npm run build)"
+                            value={cfgBuildCmd}
+                            onChange={(e) => setCfgBuildCmd(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-row-3">
+                        <div className="field-group">
+                          <label htmlFor="cfg-start-cmd" className="field-label">
+                            Start Command Override
+                          </label>
+                          <input
+                            id="cfg-start-cmd"
+                            type="text"
+                            className="input mono"
+                            placeholder="Auto (e.g. node server.js)"
+                            value={cfgStartCmd}
+                            onChange={(e) => setCfgStartCmd(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="cfg-entry" className="field-label">
+                            Entry File
+                          </label>
+                          <input
+                            id="cfg-entry"
+                            type="text"
+                            className="input mono"
+                            placeholder="Auto"
+                            value={cfgEntry}
+                            onChange={(e) => setCfgEntry(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="cfg-health-path" className="field-label">
+                            Health Check Path
+                          </label>
+                          <input
+                            id="cfg-health-path"
+                            type="text"
+                            className="input mono"
+                            placeholder="/"
+                            value={cfgHealthPath}
+                            onChange={(e) => setCfgHealthPath(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="row-btns">
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                          {savingCfg ? "Saving..." : "Save Build Settings"}
+                        </button>
+                        {cfgRepoUrl && (
+                          <button
+                            type="button"
+                            className="btn btn-live btn-sm"
+                            disabled={savingCfg || actionBusy || !token}
+                            onClick={() => void handleSaveConfig(undefined, "redeploy")}
+                          >
+                            Save &amp; Redeploy
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  )}
+
+                  {settingsSection === "env" && (
+                    <form className="deploy-form" onSubmit={(e) => void handleSaveConfig(e, "none")}>
+                      <p className="nd-sub">
+                        Stored at <span className="mono">~/apps/{selectedProject}/.env</span> with <code>chmod 600</code>.
+                        Restart or Redeploy to apply updated environment variables.
+                      </p>
+
+                      <EnvEditor
+                        value={cfgEnvText}
+                        onChange={setCfgEnvText}
+                        disabled={detail?.env_text === null}
+                      />
+
+                      {detail?.env_text !== null && (
+                        <div className="row-btns">
+                          <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                            {savingCfg ? "Saving..." : "Save .env"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-live btn-sm"
+                            disabled={savingCfg || actionBusy || !token}
+                            onClick={() => void handleSaveConfig(undefined, "restart")}
+                          >
+                            Save &amp; Restart
+                          </button>
+                        </div>
+                      )}
+                    </form>
+                  )}
+
+                  {settingsSection === "domains" && (
+                    <form className="deploy-form" onSubmit={(e) => void handleSaveConfig(e, "none")}>
+                      <div className="form-row-2">
+                        <div className="field-group">
+                          <label htmlFor="cfg-port" className="field-label">
+                            Local Port (blank = Auto)
+                          </label>
+                          <input
+                            id="cfg-port"
+                            type="number"
+                            className="input mono"
+                            min={1025}
+                            max={65535}
+                            value={cfgPort}
+                            onChange={(e) => setCfgPort(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <span className="field-label">Current Public Tunnel</span>
+                          <div className="row-btns">
+                            <input
+                              type="text"
+                              className="input mono"
+                              readOnly
+                              value={proj?.public_url || "Not exposed yet"}
+                            />
+                            {proj?.public_url && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => void copyText("dom", proj.public_url!)}
+                              >
+                                {copiedKey === "dom" ? "Copied" : "Copy"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <label className="vc-toggle-row">
+                        <input
+                          type="checkbox"
+                          checked={cfgAutoExpose}
+                          onChange={(e) => setCfgAutoExpose(e.target.checked)}
+                        />
+                        <span>
+                          <strong>Auto-Expose Cloudflare Tunnel on Redeploy</strong>
+                          <span className="nd-sub" style={{ display: "block" }}>
+                            Turn off for private backend services that should stay localhost-only.
+                          </span>
+                        </span>
+                      </label>
+
+                      <div className="row-btns">
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                          {savingCfg ? "Saving..." : "Save Networking"}
+                        </button>
+                        {detail?.expose_cmd && (
+                          <button
+                            type="button"
+                            className="btn btn-live btn-sm"
+                            disabled={actionBusy || !token}
+                            onClick={() => void handleExposeTunnel()}
+                          >
+                            {actionBusy ? "Exposing..." : proj?.public_url ? "Refresh Public Tunnel" : "Expose Public URL"}
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  )}
+
+                  {settingsSection === "git" && (
+                    <form className="deploy-form" onSubmit={(e) => void handleSaveConfig(e, "none")}>
+                      <div className="form-row-2">
+                        <div className="field-group">
+                          <label htmlFor="cfg-repo" className="field-label">
+                            GitHub Repository URL
+                          </label>
+                          <input
+                            id="cfg-repo"
+                            type="url"
+                            className="input mono"
+                            placeholder="https://github.com/username/repo.git"
+                            value={cfgRepoUrl}
+                            onChange={(e) => setCfgRepoUrl(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label htmlFor="cfg-branch" className="field-label">
+                            Production Branch
+                          </label>
+                          <input
+                            id="cfg-branch"
+                            type="text"
+                            className="input mono"
+                            placeholder="main"
+                            value={cfgBranch}
+                            onChange={(e) => setCfgBranch(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      {(proj?.commit_hash || proj?.commit_message) && (
+                        <div className="state-box mono">
+                          Latest deployed commit: <strong>{proj.commit_hash || "-"}</strong> {proj.commit_message || ""}
+                        </div>
+                      )}
+
+                      <div className="row-btns">
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={savingCfg || !token}>
+                          {savingCfg ? "Saving..." : "Save Git Config"}
+                        </button>
+                        {cfgRepoUrl && (
+                          <button
+                            type="button"
+                            className="btn btn-live btn-sm"
+                            disabled={savingCfg || actionBusy || !token}
+                            onClick={() => void handleSaveConfig(undefined, "redeploy")}
+                          >
+                            Save &amp; Redeploy
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  )}
+
+                  {settingsSection === "danger" && (
+                    <div className="vc-danger-stack">
+                      <div className="vc-danger-box">
+                        <div>
+                          <strong>Service Process Control</strong>
+                          <p className="nd-sub">
+                            Immediately stop or restart the PM2 process for <span className="mono">{selectedProject}</span>.
+                          </p>
+                        </div>
+                        <div className="row-btns">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={actionBusy || !token}
+                            onClick={() => void handlePm2Action("restart")}
+                          >
+                            Restart Service
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={actionBusy || !token}
+                            onClick={() => void handlePm2Action(proj?.pm2_status === "online" ? "stop" : "start")}
+                          >
+                            {proj?.pm2_status === "online" ? "Stop Service" : "Start Service"}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="vc-danger-box vc-danger-box-red">
+                        <div className="deploy-form">
+                          <div>
+                            <strong>Delete Project</strong>
+                            <p className="nd-sub">
+                              Permanently removes <span className="mono">~/apps/{selectedProject}</span>, stops PM2,
+                              and closes its Cloudflare Tunnel. Type <code className="mono">{selectedProject}</code> below to confirm.
+                            </p>
+                          </div>
+                          <div className="form-row-2">
+                            <input
+                              id="cfg-delete-confirm"
+                              type="text"
+                              className="input mono"
+                              placeholder={`Type ${selectedProject} to confirm`}
+                              value={deleteConfirm}
+                              onChange={(e) => setDeleteConfirm(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              disabled={actionBusy || !token || deleteConfirm.trim() !== selectedProject}
+                              onClick={() => void handleDeleteProject()}
+                            >
+                              Delete Project Permanently
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </section>
           )}

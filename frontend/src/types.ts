@@ -117,6 +117,20 @@ export interface HealthCheckReport {
   checked_at: string;
 }
 
+export interface PreviewInfo {
+  reachable: boolean;
+  http_status: number;
+  latency_ms: number;
+  content_type: string;
+  is_html: boolean;
+  frame_allowed: boolean;
+  title: string;
+  description: string;
+  snippet: string;
+  warnings: string[];
+  checked_at: string;
+}
+
 export interface DeployedApp {
   name: string;
   protected: boolean;
@@ -129,6 +143,13 @@ export interface DeployedApp {
   branch?: string;
   subdir?: string;
   entry?: string;
+  description?: string;
+  install_cmd?: string;
+  build_cmd?: string;
+  output_dir?: string;
+  start_cmd?: string;
+  health_path?: string;
+  auto_expose?: boolean;
   commit_hash?: string | null;
   commit_message?: string | null;
   status?: string;
