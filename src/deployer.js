@@ -1285,16 +1285,25 @@ async function executeDeploy(body) {
               envContent = fs.readFileSync(envPath, "utf8");
             }
           }
-          if (createdFromExample && /^DB_CONNECTION=mysql\b/m.test(envContent) && !cfg.envText.trim()) {
-            const dbDir = path.join(appDir, "database");
-            fs.mkdirSync(dbDir, { recursive: true });
-            const sqliteFile = path.join(dbDir, "database.sqlite");
-            if (!fs.existsSync(sqliteFile)) fs.writeFileSync(sqliteFile, "");
-            envContent = envContent
-              .replace(/^DB_CONNECTION=mysql\b/m, "DB_CONNECTION=sqlite")
-              .replace(/^DB_DATABASE=.*$/m, "# DB_DATABASE=sqlite");
-            fs.writeFileSync(envPath, envContent, "utf8");
-            logs.push("Configured SQLite database fallback for Laravel");
+          if (createdFromExample && !cfg.envText.trim()) {
+            let changed = false;
+            if (/^DB_CONNECTION=mysql\b/m.test(envContent)) {
+              const dbDir = path.join(appDir, "database");
+              fs.mkdirSync(dbDir, { recursive: true });
+              const sqliteFile = path.join(dbDir, "database.sqlite");
+              if (!fs.existsSync(sqliteFile)) fs.writeFileSync(sqliteFile, "");
+              envContent = envContent
+                .replace(/^DB_CONNECTION=mysql\b/m, "DB_CONNECTION=sqlite")
+                .replace(/^DB_DATABASE=.*$/m, "# DB_DATABASE=sqlite");
+              changed = true;
+              logs.push("Configured SQLite database fallback for Laravel");
+            }
+            if (!/^ASSET_URL=/m.test(envContent)) {
+              envContent = envContent.trimEnd() + "\nASSET_URL=/\n";
+              changed = true;
+              logs.push("Configured relative ASSET_URL=/ for HTTPS tunnel compatibility");
+            }
+            if (changed) fs.writeFileSync(envPath, envContent, "utf8");
           }
         }
         const mig = runStep("php", ["artisan", "migrate", "--force", "--seed"], {
