@@ -1216,13 +1216,75 @@ async function executeDeploy(body) {
       logs.push(`cargo build succeeded (${binName})`);
       pm2Args = ["start", path.join("target", "release", binName), "--name", cfg.name, "--cwd", appDir];
     } else if (detectedStack === "php") {
-      if (fs.existsSync(path.join(appDir, "composer.json")) && hasBinary("composer")) {
-        const compRes = runStep("composer", ["install", "--no-dev", "--no-interaction"], {
-          cwd: appDir,
-          timeout: 180000,
-        });
-        if (!compRes.ok) return failStep(500, "composer install failed", compRes.output);
+      if (fs.existsSync(path.join(appDir, "composer.json"))) {
+        if (!hasBinary("composer") && process.platform !== "win32") {
+          logs.push("[runtime] Installing composer via Termux apt...");
+          const upd = runStep("apt-get", ["update", "-y"], {
+            env: { DEBIAN_FRONTEND: "noninteractive" },
+            timeout: 180000,
+          });
+          if (!upd.ok) return failStep(500, `apt-get update failed: ${upd.output}`);
+          const compPkg = runStep(
+            "apt-get",
+            ["install", "-y", "-o", "Dpkg::Options::=--force-confold", "composer"],
+            { env: { DEBIAN_FRONTEND: "noninteractive" }, timeout: 300000 }
+          );
+          if (!compPkg.ok) return failStep(500, `Failed to install composer: ${compPkg.output}`);
+        }
+        if (hasBinary("composer")) {
+          const compRes = runStep(
+            "composer",
+            ["install", "--no-dev", "--no-interaction", "--prefer-dist"],
+            { cwd: appDir, timeout: 300000 }
+          );
+          if (!compRes.ok) {
+            return failStep(500, "composer install failed", compRes.output);
+          }
+          logs.push("composer install completed");
+        }
       }
+
+      // Build frontend assets (e.g. Laravel Vite) if package.json has a build script
+      const phpPkgPath = path.join(appDir, "package.json");
+      if (fs.existsSync(phpPkgPath)) {
+        try {
+          const phpPkg = JSON.parse(fs.readFileSync(phpPkgPath, "utf8"));
+          if (phpPkg?.scripts?.build) {
+            const npmInst = runStep("npm", ["install", "--no-audit", "--no-fund"], {
+              cwd: appDir,
+              timeout: 180000,
+            });
+            if (npmInst.ok) {
+              const npmBld = runStep("npm", ["run", "build"], { cwd: appDir, timeout: 180000 });
+              if (npmBld.ok) logs.push("PHP/Laravel frontend assets built");
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      // Initialize Laravel .env & APP_KEY if missing
+      const envPath = path.join(appDir, ".env");
+      const envExamplePath = path.join(appDir, ".env.example");
+      if (!fs.existsSync(envPath) && fs.existsSync(envExamplePath)) {
+        fs.copyFileSync(envExamplePath, envPath);
+        logs.push("Created .env from .env.example");
+      }
+      if (fs.existsSync(path.join(appDir, "artisan"))) {
+        if (fs.existsSync(envPath)) {
+          const envContent = fs.readFileSync(envPath, "utf8");
+          if (/^APP_KEY=\s*$/m.test(envContent)) {
+            const keyGen = runStep("php", ["artisan", "key:generate", "--force"], {
+              cwd: appDir,
+              timeout: 15000,
+            });
+            if (keyGen.ok) logs.push("Generated Laravel APP_KEY");
+          }
+        }
+        runStep("php", ["artisan", "storage:link"], { cwd: appDir, timeout: 15000 });
+      }
+
       const docRoot = fs.existsSync(path.join(appDir, "public", "index.php")) ? "public" : ".";
       pm2Args = [
         "start",
