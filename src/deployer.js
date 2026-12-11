@@ -756,6 +756,24 @@ async function executeDeploy(body) {
       let reqTxt = "";
       if (fs.existsSync(path.join(appDir, "requirements.txt"))) {
         reqTxt = fs.readFileSync(path.join(appDir, "requirements.txt"), "utf8").toLowerCase();
+        if (reqTxt.includes("psycopg2") && (!hasBinary("pg_config") || !hasBinary("clang"))) {
+          logs.push("[runtime] Detected psycopg2; installing postgresql & clang for pg_config...");
+          const upd = runStep("apt-get", ["update", "-y"], {
+            env: { DEBIAN_FRONTEND: "noninteractive" },
+            timeout: 180000,
+          });
+          if (!upd.ok) {
+            return { ok: false, status: 500, error: `apt-get update failed: ${upd.output}`, logs };
+          }
+          const pgInst = runStep(
+            "apt-get",
+            ["install", "-y", "-o", "Dpkg::Options::=--force-confold", "postgresql", "clang"],
+            { env: { DEBIAN_FRONTEND: "noninteractive" }, timeout: 600000 }
+          );
+          if (!pgInst.ok) {
+            return { ok: false, status: 500, error: `Failed to install postgresql/clang: ${pgInst.output}`, logs };
+          }
+        }
         const pipRes = runStep(pipBin, ["install", "--no-cache-dir", "-r", "requirements.txt"], {
           cwd: appDir,
           timeout: 300000,
