@@ -1967,8 +1967,11 @@ input:disabled {
   display: flex;
   align-items: center;
   width: 100%;
-  flex: 1 1 240px;
   min-width: 0;
+}
+
+.token-row .secret-input-wrap {
+  flex: 1 1 240px;
 }
 
 .secret-input-field {
