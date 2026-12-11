@@ -14,6 +14,11 @@ interface ManagePanelProps {
 
 type ProjectSubTab = "overview" | "deployments" | "logs" | "settings";
 
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
 function formatRelTime(iso?: string | null): string {
   if (!iso) return "Unknown";
   const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
@@ -643,7 +648,7 @@ export function ManagePanel({
                       Open Full Logs
                     </button>
                   </div>
-                  <pre className="log-output">{detail.last_logs.join("\n")}</pre>
+                  <pre className="log-output">{stripAnsi(detail.last_logs.join("\n"))}</pre>
                 </section>
               )}
             </div>

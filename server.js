@@ -297,6 +297,11 @@ function createAppServer(deps = {}) {
       return sendJson(res, 200, result);
     }
 
+    if (method === "GET" && pathname === "/favicon.ico") {
+      res.writeHead(204);
+      return res.end();
+    }
+
     if (method === "GET") {
       return serveStatic(res, pathname);
     }

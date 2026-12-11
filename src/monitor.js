@@ -462,6 +462,10 @@ function readTailLines(filePath, maxLines) {
   }
 }
 
+function stripAnsi(text) {
+  return String(text || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
 function getServiceLogs(service, lines = 50) {
   if (!isAllowedService(service)) {
     return { ok: false, status: 400, error: "Invalid service name" };
@@ -469,7 +473,7 @@ function getServiceLogs(service, lines = 50) {
   const clamped = Math.min(200, Math.max(10, Number(lines) || 50));
   const pm2Out = safeExecFile(
     "pm2",
-    ["logs", service, "--lines", String(clamped), "--nostream"],
+    ["logs", service, "--lines", String(clamped), "--nostream", "--no-color"],
     4000
   );
   if (pm2Out) {
@@ -478,7 +482,7 @@ function getServiceLogs(service, lines = 50) {
       service,
       lines: clamped,
       source: "pm2",
-      content: pm2Out,
+      content: stripAnsi(pm2Out),
     };
   }
 

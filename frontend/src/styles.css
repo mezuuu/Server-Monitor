@@ -583,9 +583,10 @@ input:disabled {
 
 .nd-wave-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .nd-wave-metric {
@@ -595,7 +596,7 @@ input:disabled {
 }
 
 .nd-wave-value {
-  font-size: 1.25rem;
+  font-size: 1.12rem;
   font-weight: 700;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;

@@ -303,9 +303,14 @@ function validateDeployRequest(body) {
   };
 }
 
+function stripAnsi(text) {
+  return String(text || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
 function redactSecret(text, secret) {
-  if (!secret) return String(text || "");
-  return String(text || "").split(secret).join("[REDACTED]");
+  const clean = stripAnsi(text);
+  if (!secret) return clean;
+  return clean.split(secret).join("[REDACTED]");
 }
 
 function runStep(bin, args, opts = {}) {

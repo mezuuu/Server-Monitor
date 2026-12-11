@@ -111,6 +111,37 @@ export default function App() {
     }
   }, [theme]);
 
+  // Re-verify persisted sessionStorage token on page load to restore exact role and clear stale 1x tokens
+  useEffect(() => {
+    if (!savedToken) return;
+    let active = true;
+    fetch("/api/auth/check", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${savedToken}` },
+    })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => {
+        if (!active) return;
+        if (ok && d?.ok && (d.role === "root" || d.role === "deploy")) {
+          setTokenRole(d.role);
+        } else {
+          try {
+            sessionStorage.removeItem(TOKEN_KEY);
+          } catch {
+            // ignore
+          }
+          setSavedToken("");
+          setTokenRole(null);
+        }
+      })
+      .catch(() => {
+        // ignore transient network errors on initial check
+      });
+    return () => {
+      active = false;
+    };
+  }, [savedToken]);
+
   const fetchOverview = useCallback(async () => {
     try {
       const res = await fetch("/api/overview", { cache: "no-store" });
