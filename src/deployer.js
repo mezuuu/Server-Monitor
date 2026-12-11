@@ -148,7 +148,7 @@ function validateDeployRequest(body) {
     return {
       ok: false,
       status: 400,
-      error: "Project name must be 2-32 lowercase letters, digits, or hyphens (e.g. doksli)",
+      error: "Project name must be 2-32 lowercase letters, digits, or hyphens",
     };
   }
   if (PROTECTED_APPS.has(name)) {

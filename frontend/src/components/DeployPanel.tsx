@@ -222,7 +222,7 @@ export function DeployPanel({
                 id="deploy-name"
                 type="text"
                 className="input"
-                placeholder="doksli"
+                placeholder="mezuu-app"
                 required
                 pattern="[a-z0-9][a-z0-9-]{1,31}"
                 value={name}
