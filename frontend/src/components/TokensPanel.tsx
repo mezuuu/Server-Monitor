@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { AuthSession, TokenPermissions, TokenRecord, TokensListResponse } from "../types";
+import { EyeIcon, SecretInput } from "./SecretInput";
 
 interface TokensPanelProps {
   token: string;
@@ -314,10 +315,11 @@ export function TokensPanel({
                 <label htmlFor="tok-value" className="field-label">
                   Custom Token (blank = auto-generate)
                 </label>
-                <input
+                <SecretInput
                   id="tok-value"
-                  type="text"
                   className="input mono"
+                  defaultVisible
+                  toggleLabel="custom token"
                   placeholder="Auto-generate ratel_usr_..."
                   value={newToken}
                   onChange={(e) => setNewToken(e.target.value)}
@@ -455,12 +457,15 @@ export function TokensPanel({
                       <div className="row-btns">
                         <button
                           type="button"
-                          className="vc-icon-btn"
+                          className="vc-icon-btn btn-with-icon"
+                          aria-label={isShown ? "Hide token" : "Show token"}
+                          aria-pressed={isShown}
                           onClick={() =>
                             setRevealed((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                           }
                         >
-                          {isShown ? "Hide" : "Show"}
+                          <EyeIcon visible={isShown} />
+                          <span>{isShown ? "Hide" : "Show"}</span>
                         </button>
                         <button
                           type="button"

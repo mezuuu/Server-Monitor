@@ -1146,7 +1146,7 @@ input:disabled {
 
   .nd-bottom-split {
     grid-template-columns: 1.45fr 1fr;
-    align-items: start;
+    align-items: stretch;
   }
 
   .deploy-grid {
@@ -1958,5 +1958,86 @@ input:disabled {
 @media (min-width: 960px) {
   .tok-summary-grid {
     grid-template-columns: repeat(4, 1fr);
+  }
+}
+
+/* Secret input with Eye visibility toggle */
+.secret-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.secret-input-field {
+  width: 100%;
+  padding-right: 40px;
+}
+
+.secret-eye-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.secret-eye-btn:hover,
+.secret-eye-btn:focus-visible {
+  color: var(--ink);
+  background: var(--surface-alt);
+}
+
+.btn-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Balanced desktop Projects & Services card with Host Snapshot strip */
+.nd-projects-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.nd-host-strip {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.nd-host-cell {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.nd-host-cell strong {
+  font-size: 0.78rem;
+}
+
+@media (min-width: 640px) {
+  .nd-host-strip {
+    grid-template-columns: repeat(2, 1fr);
   }
 }

@@ -1,5 +1,6 @@
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import type { AuthSession, DeployedApp, DeployResponse } from "../types";
+import { SecretInput } from "./SecretInput";
 
 interface DeployPanelProps {
   apps: DeployedApp[];
@@ -470,10 +471,10 @@ export function DeployPanel({
                       <label htmlFor="deploy-pat" className="field-label">
                         GitHub PAT (private repo)
                       </label>
-                      <input
+                      <SecretInput
                         id="deploy-pat"
-                        type="password"
                         className="input"
+                        toggleLabel="GitHub PAT"
                         placeholder="ghp_..."
                         autoComplete="off"
                         value={gitToken}

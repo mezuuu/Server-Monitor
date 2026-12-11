@@ -4,6 +4,7 @@ import { RingGauge, SemiGauge, TopBarsCard, WaveSparkCard } from "./components/G
 import { DeployPanel } from "./components/DeployPanel";
 import { ManagePanel } from "./components/ManagePanel";
 import { TokensPanel } from "./components/TokensPanel";
+import { SecretInput } from "./components/SecretInput";
 
 const POLL_MS = 2000;
 const TOKEN_KEY = "ratel_monitor_token";
@@ -498,11 +499,11 @@ export default function App() {
               <label htmlFor="monitor-token-input" className="sr-only">
                 Monitor Token
               </label>
-              <input
+              <SecretInput
                 id="monitor-token-input"
-                type="password"
                 className="input"
-                placeholder="Paste root token or 1x deploy token (termux server token)"
+                toggleLabel="monitor token"
+                placeholder="Paste root token or scoped token (termux server token)"
                 autoComplete="off"
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value)}
@@ -691,7 +692,7 @@ export default function App() {
             </section>
 
             <div className="nd-bottom-split">
-              <section aria-labelledby="pm2-heading" className="nd-card">
+              <section aria-labelledby="pm2-heading" className="nd-card nd-projects-card">
                 <div className="panel-head-row">
                   <div>
                     <h2 id="pm2-heading" className="nd-section-heading">
@@ -810,6 +811,39 @@ export default function App() {
                         })}
                       </tbody>
                     </table>
+                  </div>
+                )}
+
+                {overview && (
+                  <div className="nd-host-strip" aria-label="Host hardware summary">
+                    <div className="nd-host-cell">
+                      <span className="vc-meta-k">Host &amp; Runtime</span>
+                      <strong className="mono">
+                        {overview.device} &middot; {overview.platform}/{overview.arch}
+                      </strong>
+                    </div>
+                    <div className="nd-host-cell">
+                      <span className="vc-meta-k">Memory Cache / Buffers</span>
+                      <strong className="mono">
+                        {mem?.cached_mb ?? 0} MB cache &middot; {mem?.buffers_mb ?? 0} MB buf
+                      </strong>
+                    </div>
+                    <div className="nd-host-cell">
+                      <span className="vc-meta-k">Storage (/sdcard)</span>
+                      <strong className="mono">
+                        {overview.disks?.sdcard
+                          ? `${overview.disks.sdcard.used} / ${overview.disks.sdcard.size} (${overview.disks.sdcard.avail} free)`
+                          : dataDisk
+                          ? `${dataDisk.used} / ${dataDisk.size} (${dataDisk.avail} free)`
+                          : "N/A"}
+                      </strong>
+                    </div>
+                    <div className="nd-host-cell">
+                      <span className="vc-meta-k">Active Interfaces</span>
+                      <strong className="mono truncate">
+                        {net?.interfaces?.length ? net.interfaces.slice(0, 3).join(", ") : "wlan0"}
+                      </strong>
+                    </div>
                   </div>
                 )}
               </section>

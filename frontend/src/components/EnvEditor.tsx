@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { EyeIcon } from "./SecretInput";
 
 interface EnvEditorProps {
   value: string;
@@ -171,12 +172,15 @@ export function EnvEditor({ value, onChange, disabled }: EnvEditorProps) {
                     <div className="env-kv-actions">
                       <button
                         type="button"
-                        className="btn btn-secondary btn-sm"
+                        className="btn btn-secondary btn-sm btn-with-icon"
+                        aria-label={isShown ? `Hide ${item.key}` : `Show ${item.key}`}
+                        aria-pressed={isShown}
                         onClick={() =>
                           setRevealed((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
                         }
                       >
-                        {isShown ? "Hide" : "Show"}
+                        <EyeIcon visible={isShown} />
+                        <span>{isShown ? "Hide" : "Show"}</span>
                       </button>
                       <button
                         type="button"
