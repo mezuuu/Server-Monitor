@@ -10,6 +10,8 @@ const {
 const {
   validateDeployRequest,
   resolveTargetSubdir,
+  planPythonRequirements,
+  detectDjangoWsgi,
   detectStack,
   allocatePort,
 } = require("../src/deployer");
@@ -181,6 +183,33 @@ describe("deploy request validation", () => {
       assert.equal(detectStack(fe.dir, "auto", "frontend"), "node-frontend");
     } finally {
       fs.rmSync(mono, { recursive: true, force: true });
+    }
+  });
+
+  it("maps torch/numpy/pillow/psycopg2 to Termux apt packages and detects Django WSGI", () => {
+    const plan = planPythonRequirements(
+      "django>=4.2\npsycopg2-binary>=2.9\ntorch>=2.0\ntorchvision>=0.15\nnumpy>=1.24\nPillow>=10.0\npytesseract>=0.3.10\n"
+    );
+    assert.deepEqual(plan.aptPackages.sort(), [
+      "clang",
+      "postgresql",
+      "python-numpy",
+      "python-pillow",
+      "python-torch",
+      "python-torchvision",
+      "tesseract",
+    ]);
+    assert.deepEqual(plan.pipLines, ["django>=4.2", "psycopg2-binary>=2.9", "pytesseract>=0.3.10"]);
+
+    const djDir = fs.mkdtempSync(path.join(os.tmpdir(), "django-"));
+    try {
+      fs.writeFileSync(path.join(djDir, "manage.py"), "");
+      fs.mkdirSync(path.join(djDir, "config"), { recursive: true });
+      fs.writeFileSync(path.join(djDir, "config", "wsgi.py"), "");
+      assert.equal(detectDjangoWsgi(djDir), "config.wsgi:application");
+      assert.equal(detectStack(djDir), "python");
+    } finally {
+      fs.rmSync(djDir, { recursive: true, force: true });
     }
   });
 });

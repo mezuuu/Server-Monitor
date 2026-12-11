@@ -32,6 +32,17 @@ const RUNTIME_PKG_MAP = {
   php: { bin: "php", pkgs: ["php"] },
 };
 
+// Native Termux apt packages that avoid failing source builds on Android/aarch64 PyPI wheels
+const TERMUX_PY_APT_MAP = [
+  { match: /^torch([=<>!~]|$)/, apt: ["python-torch"], skipPip: true },
+  { match: /^torchvision([=<>!~]|$)/, apt: ["python-torchvision"], skipPip: true },
+  { match: /^torchaudio([=<>!~]|$)/, apt: ["python-torchaudio"], skipPip: true },
+  { match: /^numpy([=<>!~]|$)/, apt: ["python-numpy"], skipPip: true },
+  { match: /^(pillow|pil)([=<>!~]|$)/, apt: ["python-pillow"], skipPip: true },
+  { match: /^pytesseract([=<>!~]|$)/, apt: ["tesseract"], skipPip: false },
+  { match: /^psycopg2(-binary)?([=<>!~]|$)/, apt: ["postgresql", "clang"], skipPip: false },
+];
+
 const STATIC_SERVER_TEMPLATE = `const http = require("http");
 const fs = require("fs");
 const path = require("path");
@@ -366,7 +377,14 @@ function detectStack(appDir, requestedStack = "auto", target = "auto") {
   if (has("go.mod") || has("main.go")) return "go";
   if (has("Cargo.toml")) return "rust";
   if (has("composer.json") || has("index.php") || has("public/index.php")) return "php";
-  if (has("requirements.txt") || has("pyproject.toml") || has("app.py") || has("main.py") || has("server.py")) {
+  if (
+    has("requirements.txt") ||
+    has("pyproject.toml") ||
+    has("manage.py") ||
+    has("app.py") ||
+    has("main.py") ||
+    has("server.py")
+  ) {
     return "python";
   }
 
@@ -501,6 +519,45 @@ function detectPythonEntry(appDir, requestedEntry) {
     if (fs.existsSync(path.join(appDir, f))) return f;
   }
   return null;
+}
+
+function detectDjangoWsgi(appDir) {
+  if (!fs.existsSync(path.join(appDir, "manage.py"))) return null;
+  for (const entry of fs.readdirSync(appDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    if (fs.existsSync(path.join(appDir, entry.name, "wsgi.py"))) {
+      return `${entry.name}.wsgi:application`;
+    }
+  }
+  return null;
+}
+
+function planPythonRequirements(reqContent) {
+  const aptPackages = new Set();
+  const pipLines = [];
+  const skippedForApt = [];
+
+  for (const rawLine of String(reqContent || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const normalized = line.toLowerCase().replace(/\s+/g, "");
+    let skipPip = false;
+    for (const rule of TERMUX_PY_APT_MAP) {
+      if (rule.match.test(normalized)) {
+        for (const p of rule.apt) aptPackages.add(p);
+        if (rule.skipPip) {
+          skipPip = true;
+          skippedForApt.push(line);
+        }
+      }
+    }
+    if (!skipPip) pipLines.push(line);
+  }
+  return {
+    aptPackages: Array.from(aptPackages),
+    pipLines,
+    skippedForApt,
+  };
 }
 
 function detectStaticRoot(appDir) {
@@ -747,17 +804,14 @@ async function executeDeploy(body) {
       pm2Args = ["start", "_static_server.js", "--name", cfg.name, "--cwd", appDir];
     } else if (detectedStack === "python") {
       const venvDir = path.join(appDir, ".venv");
-      const venvRes = runStep("python3", ["-m", "venv", venvDir], { cwd: appDir, timeout: 60000 });
-      if (!venvRes.ok) {
-        return { ok: false, status: 500, error: "Failed to create Python venv", logs: [...logs, venvRes.output] };
-      }
-      const pipBin = path.join(venvDir, "bin", "pip");
-      const pyBin = path.join(venvDir, "bin", "python");
       let reqTxt = "";
+      let pyPlan = { aptPackages: [], pipLines: [], skippedForApt: [] };
+
       if (fs.existsSync(path.join(appDir, "requirements.txt"))) {
-        reqTxt = fs.readFileSync(path.join(appDir, "requirements.txt"), "utf8").toLowerCase();
-        if (reqTxt.includes("psycopg2") && (!hasBinary("pg_config") || !hasBinary("clang"))) {
-          logs.push("[runtime] Detected psycopg2; installing postgresql & clang for pg_config...");
+        reqTxt = fs.readFileSync(path.join(appDir, "requirements.txt"), "utf8");
+        pyPlan = planPythonRequirements(reqTxt);
+        if (pyPlan.aptPackages.length > 0 && process.platform !== "win32") {
+          logs.push(`[runtime] Installing Termux native packages: ${pyPlan.aptPackages.join(", ")}...`);
           const upd = runStep("apt-get", ["update", "-y"], {
             env: { DEBIAN_FRONTEND: "noninteractive" },
             timeout: 180000,
@@ -765,30 +819,69 @@ async function executeDeploy(body) {
           if (!upd.ok) {
             return { ok: false, status: 500, error: `apt-get update failed: ${upd.output}`, logs };
           }
-          const pgInst = runStep(
+          const aptRes = runStep(
             "apt-get",
-            ["install", "-y", "-o", "Dpkg::Options::=--force-confold", "postgresql", "clang"],
+            ["install", "-y", "-o", "Dpkg::Options::=--force-confold", ...pyPlan.aptPackages],
             { env: { DEBIAN_FRONTEND: "noninteractive" }, timeout: 600000 }
           );
-          if (!pgInst.ok) {
-            return { ok: false, status: 500, error: `Failed to install postgresql/clang: ${pgInst.output}`, logs };
+          if (!aptRes.ok) {
+            return {
+              ok: false,
+              status: 500,
+              error: `Failed to install Termux Python packages: ${aptRes.output}`,
+              logs,
+            };
+          }
+          if (pyPlan.skippedForApt.length > 0) {
+            logs.push(`[runtime] Using Termux apt wheels for: ${pyPlan.skippedForApt.join(", ")}`);
           }
         }
-        const pipRes = runStep(pipBin, ["install", "--no-cache-dir", "-r", "requirements.txt"], {
+      }
+
+      const venvRes = runStep("python3", ["-m", "venv", "--system-site-packages", venvDir], {
+        cwd: appDir,
+        timeout: 60000,
+      });
+      if (!venvRes.ok) {
+        return { ok: false, status: 500, error: "Failed to create Python venv", logs: [...logs, venvRes.output] };
+      }
+
+      const pipBin = path.join(venvDir, "bin", "pip");
+      const pyBin = path.join(venvDir, "bin", "python");
+
+      if (pyPlan.pipLines.length > 0) {
+        const filteredReqPath = path.join(stagingBase, "requirements.filtered.txt");
+        fs.writeFileSync(filteredReqPath, pyPlan.pipLines.join("\n") + "\n", "utf8");
+        const pipRes = runStep(pipBin, ["install", "--no-cache-dir", "-r", filteredReqPath], {
           cwd: appDir,
           timeout: 300000,
         });
         if (!pipRes.ok) {
           return { ok: false, status: 500, error: "pip install failed", logs: [...logs, pipRes.output] };
         }
-        logs.push("pip install -r requirements.txt completed");
+        logs.push("pip install completed");
       }
+
+      const djangoWsgi = detectDjangoWsgi(appDir);
       const pyEntry = detectPythonEntry(appDir, cfg.entry);
-      if (!pyEntry) {
-        return { ok: false, status: 400, error: "No Python entry file (main.py/app.py/server.py) found", logs };
-      }
-      const isAsgi = reqTxt.includes("fastapi") || reqTxt.includes("uvicorn");
-      if (isAsgi) {
+      const reqLower = reqTxt.toLowerCase();
+
+      if (djangoWsgi && !cfg.entry) {
+        pm2Args = [
+          "start",
+          pyBin,
+          "--name",
+          cfg.name,
+          "--cwd",
+          appDir,
+          "--",
+          "-m",
+          "gunicorn",
+          djangoWsgi,
+          "--bind",
+          `0.0.0.0:${assignedPort}`,
+        ];
+      } else if (pyEntry && (reqLower.includes("fastapi") || reqLower.includes("uvicorn"))) {
         const mod = pyEntry.replace(/\.py$/, "").replace(/\//g, ".");
         pm2Args = [
           "start",
@@ -806,9 +899,11 @@ async function executeDeploy(body) {
           "--port",
           String(assignedPort),
         ];
-      } else {
+      } else if (pyEntry) {
         pm2Env.FLASK_RUN_PORT = String(assignedPort);
         pm2Args = ["start", pyBin, "--name", cfg.name, "--cwd", appDir, "--", pyEntry];
+      } else {
+        return { ok: false, status: 400, error: "No Python entry file (main.py/app.py/manage.py) found", logs };
       }
     } else if (detectedStack === "go") {
       const buildRes = runStep("go", ["build", "-o", "app-bin", "."], { cwd: appDir, timeout: 300000 });
@@ -918,6 +1013,8 @@ module.exports = {
   ALLOWED_TARGETS,
   validateDeployRequest,
   resolveTargetSubdir,
+  planPythonRequirements,
+  detectDjangoWsgi,
   allocatePort,
   detectStack,
   listDeployedApps,
