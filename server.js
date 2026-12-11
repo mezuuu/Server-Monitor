@@ -206,7 +206,7 @@ function createAppServer(deps = {}) {
 }
 
 if (require.main === module) {
-  startSampler(2500);
+  startSampler(2000);
   const gistSync = createGistSync();
   gistSync.start(15000);
   const server = createAppServer();

@@ -1,7 +1,7 @@
 const os = require("os");
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
 
 const CORE_SERVICES = new Set([
   "wa-bot",
@@ -29,7 +29,16 @@ let lastNetRates = {
   total_tx_mb: 0,
   interfaces: [],
 };
+
+// Non-blocking background caches so GET /api/overview responds in <2ms
+let cachedCores = null;
+let cachedPm2 = null;
+let pm2Refreshing = false;
+let cachedDisks = { data: null, sdcard: null, initialized: false };
+let diskRefreshing = false;
 let samplerInterval = null;
+let pm2Interval = null;
+let diskInterval = null;
 
 function loadEnvFile(envPath) {
   try {
@@ -92,6 +101,21 @@ function getDisk(mountPath = DATA_MOUNT) {
   return lines.length >= 2 ? parseDfLine(lines[lines.length - 1]) : null;
 }
 
+function refreshDisksAsync() {
+  if (process.platform === "win32" || diskRefreshing) return;
+  diskRefreshing = true;
+  execFile("df", ["-h", DATA_MOUNT], { timeout: 3000, encoding: "utf8" }, (_err, stdout) => {
+    const lines = String(stdout || "").trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length >= 2) cachedDisks.data = parseDfLine(lines[lines.length - 1]);
+    execFile("df", ["-h", SDCARD_MOUNT], { timeout: 3000, encoding: "utf8" }, (_err2, stdout2) => {
+      const lines2 = String(stdout2 || "").trim().split(/\r?\n/).filter(Boolean);
+      if (lines2.length >= 2) cachedDisks.sdcard = parseDfLine(lines2[lines2.length - 1]);
+      cachedDisks.initialized = true;
+      diskRefreshing = false;
+    });
+  });
+}
+
 function parseMemInfo(raw) {
   const map = {};
   for (const line of String(raw || "").split(/\r?\n/)) {
@@ -102,6 +126,11 @@ function parseMemInfo(raw) {
   const totalKb = map.MemTotal;
   const availKb = map.MemAvailable ?? (map.MemFree || 0) + (map.Buffers || 0) + (map.Cached || 0);
   const usedKb = Math.max(0, totalKb - availKb);
+  const swapTotalKb = map.SwapTotal || 0;
+  const swapFreeKb = map.SwapFree || 0;
+  const swapUsedKb = Math.max(0, swapTotalKb - swapFreeKb);
+  const swapPct = swapTotalKb > 0 ? Number(((swapUsedKb / swapTotalKb) * 100).toFixed(1)) : 0;
+
   return {
     total_mb: Math.round(totalKb / 1024),
     used_mb: Math.round(usedKb / 1024),
@@ -109,6 +138,10 @@ function parseMemInfo(raw) {
     cached_mb: Math.round((map.Cached || 0) / 1024),
     buffers_mb: Math.round((map.Buffers || 0) / 1024),
     used_pct: Number(((usedKb / totalKb) * 100).toFixed(2)),
+    swap_total_mb: Math.round(swapTotalKb / 1024),
+    swap_used_mb: Math.round(swapUsedKb / 1024),
+    swap_free_mb: Math.round(swapFreeKb / 1024),
+    swap_pct: swapPct,
   };
 }
 
@@ -132,6 +165,10 @@ function getMemoryStats() {
     cached_mb: 0,
     buffers_mb: 0,
     used_pct: Number(((usedMem / totalMem) * 100).toFixed(2)),
+    swap_total_mb: 0,
+    swap_used_mb: 0,
+    swap_free_mb: 0,
+    swap_pct: 0,
   };
 }
 
@@ -163,7 +200,7 @@ function sampleNetwork() {
     const raw = fs.readFileSync("/proc/net/dev", "utf8");
     const { rxBytes, txBytes, interfaces } = parseProcNetDev(raw);
     const now = Date.now();
-    if (prevNetSample && now > prevNetSample.ts) {
+    if (prevNetSample && now - prevNetSample.ts >= 400) {
       const dtSec = (now - prevNetSample.ts) / 1000;
       const dRx = Math.max(0, rxBytes - prevNetSample.rxBytes);
       const dTx = Math.max(0, txBytes - prevNetSample.txBytes);
@@ -178,26 +215,25 @@ function sampleNetwork() {
         total_tx_mb: Number((txBytes / 1024 / 1024).toFixed(1)),
         interfaces,
       };
-    } else {
+      prevNetSample = { ts: now, rxBytes, txBytes };
+    } else if (!prevNetSample) {
       lastNetRates = {
         ...lastNetRates,
         total_rx_mb: Number((rxBytes / 1024 / 1024).toFixed(1)),
         total_tx_mb: Number((txBytes / 1024 / 1024).toFixed(1)),
         interfaces,
       };
+      prevNetSample = { ts: now, rxBytes, txBytes };
     }
-    prevNetSample = { ts: now, rxBytes, txBytes };
   } catch {
     // /proc/net/dev unavailable
   }
   return lastNetRates;
 }
 
-function getPm2List() {
-  const raw = safeExecFile("pm2", ["jlist"], 4000);
-  if (!raw) return [];
+function parsePm2Json(raw) {
   try {
-    const arr = JSON.parse(raw);
+    const arr = JSON.parse(raw || "[]");
     if (!Array.isArray(arr)) return [];
     const now = Date.now();
     return arr.map((p) => {
@@ -217,8 +253,29 @@ function getPm2List() {
   }
 }
 
+function getPm2List() {
+  if (cachedPm2 !== null) return cachedPm2;
+  const raw = safeExecFile("pm2", ["jlist"], 4000);
+  return parsePm2Json(raw);
+}
+
+function refreshPm2Async() {
+  if (pm2Refreshing) return;
+  pm2Refreshing = true;
+  execFile("pm2", ["jlist"], { timeout: 4000, encoding: "utf8" }, (err, stdout) => {
+    if (!err && stdout) {
+      cachedPm2 = parsePm2Json(stdout.trim());
+    } else if (cachedPm2 === null) {
+      cachedPm2 = [];
+    }
+    pm2Refreshing = false;
+  });
+}
+
 function getCpuCores() {
-  return Number(safeExecFile("nproc", [])) || os.cpus().length || 1;
+  if (cachedCores !== null) return cachedCores;
+  cachedCores = Number(safeExecFile("nproc", [])) || os.cpus().length || 1;
+  return cachedCores;
 }
 
 function recordSample() {
@@ -242,11 +299,21 @@ function recordSample() {
   }
 }
 
-function startSampler(intervalMs = 2500) {
+function startSampler(intervalMs = 2000) {
   if (samplerInterval) return;
+  getCpuCores();
   recordSample();
+  refreshPm2Async();
+  refreshDisksAsync();
+
   samplerInterval = setInterval(recordSample, intervalMs);
   samplerInterval.unref();
+
+  pm2Interval = setInterval(refreshPm2Async, 2500);
+  pm2Interval.unref();
+
+  diskInterval = setInterval(refreshDisksAsync, 10000);
+  diskInterval.unref();
 }
 
 function stopSampler() {
@@ -254,10 +321,26 @@ function stopSampler() {
     clearInterval(samplerInterval);
     samplerInterval = null;
   }
+  if (pm2Interval) {
+    clearInterval(pm2Interval);
+    pm2Interval = null;
+  }
+  if (diskInterval) {
+    clearInterval(diskInterval);
+    diskInterval = null;
+  }
+}
+
+function getCachedDisk(mountPath, deps) {
+  if (deps.getDisk) return deps.getDisk(mountPath);
+  if (cachedDisks.initialized) {
+    if (mountPath === DATA_MOUNT) return cachedDisks.data;
+    if (mountPath === SDCARD_MOUNT) return cachedDisks.sdcard;
+  }
+  return getDisk(mountPath);
 }
 
 function collectHealth(deps = {}) {
-  const getDiskFn = deps.getDisk || getDisk;
   const getPm2Fn = deps.getPm2List || getPm2List;
   const readJsonFn = deps.readJsonFile || readJsonFile;
   const mem = getMemoryStats();
@@ -280,7 +363,7 @@ function collectHealth(deps = {}) {
       free_mb: mem.free_mb,
       used_pct: Math.round(mem.used_pct),
     },
-    disk: getDiskFn(DATA_MOUNT),
+    disk: getCachedDisk(DATA_MOUNT, deps),
     pm2: getPm2Fn(),
     task_progress: readJsonFn(DEFAULT_PROGRESS_FILE),
   };
@@ -296,12 +379,13 @@ function getAllowedServicesList(pm2List = []) {
 
 function collectOverview(deps = {}) {
   const health = collectHealth(deps);
-  const getDiskFn = deps.getDisk || getDisk;
   const readJsonFn = deps.readJsonFile || readJsonFile;
   const tunnelData = readJsonFn(DEFAULT_TUNNEL_FILE);
   const memDetailed = getMemoryStats();
-  const net = sampleNetwork();
-  const loadPct = Number(((health.cpu.loadavg[0] / (health.cpu.cores || 1)) * 100).toFixed(1));
+  const net = samplerInterval ? lastNetRates : sampleNetwork();
+  const load1 = health.cpu.loadavg[0] || 0;
+  const cores = health.cpu.cores || 1;
+  const loadPct = Number(((load1 / cores) * 100).toFixed(1));
 
   if (historyBuffer.length === 0) {
     recordSample();
@@ -328,7 +412,7 @@ function collectOverview(deps = {}) {
     history: historyBuffer.slice(-HISTORY_LIMIT),
     disks: {
       data: health.disk,
-      sdcard: getDiskFn(SDCARD_MOUNT),
+      sdcard: getCachedDisk(SDCARD_MOUNT, deps),
     },
     tunnels_updated_at: tunnelData?.updated_at || null,
     tunnels,
@@ -344,7 +428,6 @@ function collectOverview(deps = {}) {
 function isAllowedService(service) {
   if (typeof service !== "string" || !SERVICE_SLUG_RE.test(service)) return false;
   if (CORE_SERVICES.has(service)) return true;
-  // Also allow user-deployed apps residing in ~/apps/<service>
   try {
     const candidate = path.resolve(APPS_DIR, service);
     if (candidate.startsWith(path.resolve(APPS_DIR) + path.sep) && fs.existsSync(candidate)) {
@@ -414,6 +497,7 @@ function restartService(service) {
       timeout: 8000,
       encoding: "utf8",
     }).trim();
+    refreshPm2Async();
     return { ok: true, service, output: out };
   } catch (err) {
     return {

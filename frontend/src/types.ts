@@ -76,6 +76,10 @@ export interface OverviewResponse {
     cached_mb?: number;
     buffers_mb?: number;
     used_pct: number;
+    swap_total_mb?: number;
+    swap_used_mb?: number;
+    swap_free_mb?: number;
+    swap_pct?: number;
   };
   network?: NetworkStats;
   history?: HistoryPoint[];

@@ -3,7 +3,7 @@ import type { DeployedApp, LogsResponse, OverviewResponse } from "./types";
 import { RingGauge, SemiGauge, TopBarsCard, WaveSparkCard } from "./components/Gauges";
 import { DeployPanel } from "./components/DeployPanel";
 
-const POLL_MS = 3000;
+const POLL_MS = 2000;
 const TOKEN_KEY = "ratel_monitor_token";
 const THEME_KEY = "ratel_monitor_theme";
 const DEFAULT_SERVICES = [
@@ -13,14 +13,7 @@ const DEFAULT_SERVICES = [
   "tunnel-server-monitor",
 ];
 
-const BAR_PALETTE = [
-  "#991b1b",
-  "#3f6212",
-  "#9a3412",
-  "#0369a1",
-  "#6d28d9",
-  "#0f766e",
-];
+const BAR_COLOR_VARS = ["--bar-1", "--bar-2", "--bar-3", "--bar-4"];
 
 type TabKey = "metrics" | "deploy" | "logs" | "tasks";
 
@@ -32,20 +25,22 @@ function formatUptime(sec: number): string {
   return d > 0 ? `${d}d ${h}h ${m}m` : `${h}h ${m}m`;
 }
 
-function formatNetRate(kbps: number): { value: string; unit: string; pct: number } {
+function formatNetRate(kbps: number): { num: number; decimals: number; unit: string; pct: number } {
   const val = Math.max(0, Number(kbps) || 0);
   if (val >= 1000) {
     const mbps = val / 1000;
     return {
-      value: mbps.toFixed(2),
+      num: mbps,
+      decimals: 2,
       unit: "Mbit/s",
       pct: Math.min(100, (mbps / 50) * 100),
     };
   }
   return {
-    value: val.toFixed(1),
+    num: val,
+    decimals: 1,
     unit: "Kbit/s",
-    pct: Math.min(100, (val / 1000) * 100),
+    pct: Math.min(100, (val / 500) * 100),
   };
 }
 
@@ -238,6 +233,7 @@ export default function App() {
     void fetchLogsFor(svc, logLines);
   };
 
+  const ready = Boolean(overview);
   const controlsEnabled = Boolean(overview?.controls?.restart_enabled);
   const deployEnabled = Boolean(overview?.controls?.deploy_enabled);
   const allowedServices = overview?.controls?.allowed_services || DEFAULT_SERVICES;
@@ -249,14 +245,16 @@ export default function App() {
 
   const mem = overview?.memory;
   const memPct = Number(mem?.used_pct ?? 0);
+  const swapTotal = Number(mem?.swap_total_mb ?? 0);
+  const swapUsed = Number(mem?.swap_used_mb ?? 0);
+  const swapPct = Number(mem?.swap_pct ?? 0);
+
   const cpuCores = overview?.cpu?.cores || 8;
   const load1 = overview?.cpu?.loadavg?.[0] ?? 0;
-  const cpuLoadPct = Number(overview?.cpu?.load_pct ?? (load1 / cpuCores) * 100);
+  const cpuLoadMax = Math.max(12, Math.ceil(cpuCores * 1.5), Math.ceil(load1 + 2));
 
   const dataDisk = overview?.disks?.data || overview?.disk;
-  const sdDisk = overview?.disks?.sdcard;
   const dataDiskPct = dataDisk?.use_pct_num ?? parseInt(dataDisk?.use_pct || "0", 10);
-  const sdDiskPct = sdDisk?.use_pct_num ?? parseInt(sdDisk?.use_pct || "0", 10);
 
   const net = overview?.network;
   const netIn = formatNetRate(net?.inbound_kbps ?? 0);
@@ -270,22 +268,22 @@ export default function App() {
 
   const topCpuRows = [...pm2List]
     .sort((a, b) => b.cpu - a.cpu)
-    .slice(0, 6)
+    .slice(0, 4)
     .map((p, i) => ({
       label: p.name,
       value: Math.max(p.cpu, 0.1),
       displayValue: `${p.cpu.toFixed(1)}%`,
-      color: BAR_PALETTE[i % BAR_PALETTE.length],
+      colorVar: BAR_COLOR_VARS[i % BAR_COLOR_VARS.length],
     }));
 
   const topMemRows = [...pm2List]
     .sort((a, b) => b.mem_mb - a.mem_mb)
-    .slice(0, 6)
+    .slice(0, 4)
     .map((p, i) => ({
       label: p.name,
       value: Math.max(p.mem_mb, 1),
       displayValue: `${p.mem_mb} MB`,
-      color: BAR_PALETTE[(i + 2) % BAR_PALETTE.length],
+      colorVar: BAR_COLOR_VARS[(i + 2) % BAR_COLOR_VARS.length],
     }));
 
   const tunnels = overview?.tunnels || [];
@@ -299,8 +297,8 @@ export default function App() {
             <h1>Ratel Cell</h1>
             <span className="nd-node-meta">
               {overview
-                ? `${overview.arch} | Node ${overview.node_version} | Up ${formatUptime(overview.uptime_sec)}`
-                : "Connecting..."}
+                ? `${overview.arch} · Node ${overview.node_version} · Up ${formatUptime(overview.uptime_sec)}`
+                : "Connecting to host..."}
             </span>
           </div>
 
@@ -311,10 +309,11 @@ export default function App() {
               aria-pressed={!paused}
               onClick={handleTogglePause}
             >
-              {paused ? "Paused" : "Playing"}
+              <span className="stream-dot" aria-hidden="true" />
+              {paused ? "Paused" : "Live 2s"}
             </button>
             <span className="nd-time-window mono" aria-live="polite">
-              {paused ? "Stream paused" : `Live 3s | ${lastSynced}`}
+              {paused ? "Updates paused" : lastSynced}
             </span>
           </div>
 
@@ -327,7 +326,7 @@ export default function App() {
                 Stopped <strong className="cnt-warn">{stoppedCount}</strong>
               </span>
               <span className="nd-counter">
-                Errored <strong className="cnt-err">{erroredCount}</strong>
+                Err <strong className="cnt-err">{erroredCount}</strong>
               </span>
             </div>
 
@@ -347,7 +346,7 @@ export default function App() {
               aria-label="Switch color theme"
               onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
             >
-              {theme === "dark" ? "Light" : "Dark"}
+              {theme === "dark" ? "Paper" : "Dark"}
             </button>
           </div>
         </div>
@@ -387,7 +386,7 @@ export default function App() {
               <div>
                 <strong>Monitor Token Authentication</strong>
                 <p className="nd-sub">
-                  Required to deploy apps, delete user apps, or restart PM2 services. Stored in browser sessionStorage only.
+                  Required for service restarts and app deployment. Stored in browser sessionStorage only.
                 </p>
               </div>
               <button
@@ -438,9 +437,11 @@ export default function App() {
           <>
             <section aria-labelledby="sys-heading" className="nd-section">
               <div className="nd-section-bar">
-                <h2 id="sys-heading" className="nd-section-heading">
-                  System
-                </h2>
+                <div>
+                  <h2 id="sys-heading" className="nd-section-heading">
+                    System Telemetry
+                  </h2>
+                </div>
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -452,85 +453,107 @@ export default function App() {
 
               <div className="nd-row-gauges">
                 <RingGauge
-                  title="Disk Used (/data)"
-                  valueText={dataDisk ? String(dataDiskPct) : "--"}
-                  unit="%"
-                  subText={dataDisk ? `${dataDisk.used} / ${dataDisk.size} (${dataDisk.avail} free)` : "Unavailable"}
+                  title="Disk (/data)"
+                  value={dataDiskPct}
                   pct={dataDiskPct}
-                  color="#38bdf8"
+                  decimals={0}
+                  unit="%"
+                  subText={
+                    dataDisk
+                      ? `${dataDisk.used} / ${dataDisk.size} (${dataDisk.avail} free)`
+                      : "Disk stats unavailable"
+                  }
+                  ready={ready && Boolean(dataDisk)}
+                  colorVar="--gauge-disk"
                 />
 
                 <RingGauge
-                  title="Disk Used (/sdcard)"
-                  valueText={sdDisk ? String(sdDiskPct) : "--"}
+                  title="Swap Memory"
+                  value={swapPct}
+                  pct={swapPct}
+                  decimals={1}
                   unit="%"
-                  subText={sdDisk ? `${sdDisk.used} / ${sdDisk.size} (${sdDisk.avail} free)` : "Unavailable"}
-                  pct={sdDiskPct}
-                  color="#ef4444"
+                  subText={
+                    swapTotal > 0
+                      ? `${swapUsed} / ${swapTotal} MB used`
+                      : "Swap inactive"
+                  }
+                  ready={ready}
+                  colorVar="--gauge-swap"
                 />
 
                 <SemiGauge
-                  title="CPU Load Capacity"
-                  value={cpuLoadPct}
-                  max={100}
-                  valueText={overview ? cpuLoadPct.toFixed(1) : "--"}
-                  unit="%"
+                  title="System Load (1m)"
+                  value={load1}
+                  max={cpuLoadMax}
+                  decimals={2}
+                  unit="load"
                   subText={
                     overview
-                      ? `${cpuCores} cores | load ${overview.cpu.loadavg.join(" / ")}`
-                      : "Waiting..."
+                      ? `${cpuCores} cores · avg ${overview.cpu.loadavg.join(" / ")}`
+                      : "Waiting for host..."
                   }
-                  color="#3b82f6"
+                  ready={ready}
+                  colorVar="--gauge-cpu"
                 />
 
                 <SemiGauge
                   title="Used RAM"
                   value={memPct}
                   max={100}
-                  valueText={mem ? memPct.toFixed(2) : "--"}
+                  decimals={2}
                   unit="%"
                   subText={
                     mem
                       ? `${mem.used_mb} / ${mem.total_mb} MB (${mem.free_mb} MB avail)`
-                      : "Waiting..."
+                      : "Waiting for host..."
                   }
-                  color="#c8d61c"
+                  ready={ready}
+                  colorVar="--gauge-ram"
                 />
 
                 <RingGauge
                   title="Network Inbound"
-                  valueText={overview ? netIn.value : "--"}
-                  unit={netIn.unit}
-                  subText={net ? `Total RX: ${net.total_rx_mb} MB` : "Sampling..."}
+                  value={netIn.num}
                   pct={netIn.pct}
-                  color="#3b82f6"
+                  decimals={netIn.decimals}
+                  unit={netIn.unit}
+                  subText={net ? `Total RX ${net.total_rx_mb} MB` : "Sampling..."}
+                  ready={ready}
+                  colorVar="--gauge-in"
                 />
 
                 <RingGauge
                   title="Network Outbound"
-                  valueText={overview ? netOut.value : "--"}
-                  unit={netOut.unit}
-                  subText={net ? `Total TX: ${net.total_tx_mb} MB` : "Sampling..."}
+                  value={netOut.num}
                   pct={netOut.pct}
-                  color="#f97316"
+                  decimals={netOut.decimals}
+                  unit={netOut.unit}
+                  subText={net ? `Total TX ${net.total_tx_mb} MB` : "Sampling..."}
+                  ready={ready}
+                  colorVar="--gauge-out"
                 />
               </div>
 
               <div className="nd-row-waves">
                 <WaveSparkCard
-                  title="System Load (1m avg)"
-                  valueText={overview ? load1.toFixed(2) : "--"}
+                  title="Load Trend (1m)"
+                  value={load1}
+                  decimals={2}
                   unit="load"
                   points={loadSeries}
-                  color="#3b82f6"
+                  ready={ready}
+                  colorVar="--gauge-cpu"
                 />
 
                 <WaveSparkCard
-                  title="Memory Pressure"
-                  valueText={mem ? memPct.toFixed(2) : "--"}
+                  title="Memory Trend"
+                  value={memPct}
+                  decimals={2}
                   unit="%"
                   points={ramSeries}
-                  color="#c8d61c"
+                  ready={ready}
+                  colorVar="--gauge-ram"
                 />
 
                 <TopBarsCard
@@ -541,26 +564,30 @@ export default function App() {
                 />
 
                 <TopBarsCard
-                  title="Top Services by Used RAM"
+                  title="Top Services by RAM"
                   valueHeader="Mem MB"
                   rows={topMemRows}
                   emptyText={loading ? "Loading PM2..." : "No active PM2 services"}
                 />
 
                 <WaveSparkCard
-                  title="Inbound Traffic Wave"
-                  valueText={overview ? netIn.value : "--"}
+                  title="Inbound Traffic"
+                  value={netIn.num}
+                  decimals={netIn.decimals}
                   unit={netIn.unit}
                   points={netInSeries}
-                  color="#38bdf8"
+                  ready={ready}
+                  colorVar="--gauge-in"
                 />
 
                 <WaveSparkCard
-                  title="Outbound Traffic Wave"
-                  valueText={overview ? netOut.value : "--"}
+                  title="Outbound Traffic"
+                  value={netOut.num}
+                  decimals={netOut.decimals}
                   unit={netOut.unit}
                   points={netOutSeries}
-                  color="#f97316"
+                  ready={ready}
+                  colorVar="--gauge-out"
                 />
               </div>
             </section>
