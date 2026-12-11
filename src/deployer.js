@@ -589,7 +589,39 @@ function detectRustBinaryName(appDir) {
   return null;
 }
 
-function listDeployedApps(pm2List = []) {
+function readDeployMeta(appDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(appDir, ".ratel-deploy.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeDeployMeta(appDir, meta) {
+  fs.writeFileSync(path.join(appDir, ".ratel-deploy.json"), JSON.stringify(meta, null, 2), "utf8");
+}
+
+function getGitCommitInfo(dir) {
+  const hash = runStep("git", ["rev-parse", "--short", "HEAD"], { cwd: dir, timeout: 5000 });
+  const msg = runStep("git", ["log", "-1", "--pretty=%s"], { cwd: dir, timeout: 5000 });
+  return {
+    commit_hash: hash.ok ? hash.output : null,
+    commit_message: msg.ok ? msg.output : null,
+  };
+}
+
+function findTunnelForApp(name, port, tunnels = []) {
+  const norm = String(name || "").replace(/-/g, "_");
+  for (const t of tunnels) {
+    if (!t) continue;
+    if (t.service === name || t.service === norm || (port && Number(t.port) === Number(port))) {
+      return t.public_url || null;
+    }
+  }
+  return null;
+}
+
+function listDeployedApps(pm2List = [], tunnels = []) {
   const appsDir = getAppsDir();
   const pm2Map = new Map(pm2List.map((p) => [p.name, p]));
   const result = [];
@@ -599,26 +631,212 @@ function listDeployedApps(pm2List = []) {
     if (!entry.isDirectory()) continue;
     const name = entry.name;
     const appDir = path.join(appsDir, name);
-    const metaPath = path.join(appDir, ".ratel-deploy.json");
-    let meta = null;
-    try {
-      meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    } catch {
-      // core or manual app
-    }
+    const meta = readDeployMeta(appDir);
     const pm2Proc = pm2Map.get(name);
+    const port = meta?.port || (name === "wa-bot" ? 7860 : name === "server-monitor" ? 3000 : null);
+    const pm2Status = pm2Proc?.status || "not-running";
+    const deployStatus =
+      meta?.status ||
+      (pm2Status === "online" ? "ready" : pm2Status === "errored" ? "failed" : "ready");
+
     result.push({
       name,
       protected: PROTECTED_APPS.has(name),
       mode: meta?.stack || meta?.mode || (name === "tunnel-manager" ? "system" : "node-backend"),
-      port: meta?.port || (name === "wa-bot" ? 7860 : name === "server-monitor" ? 3000 : null),
+      stack: meta?.stack || meta?.mode || (name === "tunnel-manager" ? "system" : "node-backend"),
+      target: meta?.target || "auto",
+      port,
       source: meta?.source || "manual",
+      repo_url: meta?.repo_url || null,
+      branch: meta?.branch || "main",
+      subdir: meta?.subdir || "",
+      entry: meta?.entry || "",
+      commit_hash: meta?.commit_hash || null,
+      commit_message: meta?.commit_message || null,
+      status: pm2Status === "online" ? "ready" : deployStatus,
+      last_error: meta?.last_error || null,
       deployed_at: meta?.deployed_at || null,
-      pm2_status: pm2Proc?.status || "not-running",
+      pm2_status: pm2Status,
+      pid: pm2Proc?.pid || 0,
+      cpu: pm2Proc?.cpu ?? 0,
       mem_mb: pm2Proc?.mem_mb ?? 0,
+      restarts: pm2Proc?.restarts ?? 0,
+      uptime_sec: pm2Proc?.uptime_sec ?? 0,
+      public_url: findTunnelForApp(name, port, tunnels),
     });
   }
   return result.sort((a, b) => Number(b.protected) - Number(a.protected) || a.name.localeCompare(b.name));
+}
+
+function getAppDetail(name, pm2List = [], tunnels = [], includeEnv = false) {
+  const clean = String(name || "").trim().toLowerCase();
+  if (!SLUG_RE.test(clean)) {
+    return { ok: false, status: 400, error: "Invalid app name" };
+  }
+  const appsDir = getAppsDir();
+  const appDir = path.resolve(appsDir, clean);
+  if (!appDir.startsWith(path.resolve(appsDir) + path.sep) || !fs.existsSync(appDir)) {
+    return { ok: false, status: 404, error: `Project '${clean}' not found` };
+  }
+
+  const apps = listDeployedApps(pm2List, tunnels);
+  const summary = apps.find((a) => a.name === clean);
+  const meta = readDeployMeta(appDir) || {};
+
+  let envText = null;
+  if (includeEnv && !PROTECTED_APPS.has(clean)) {
+    const envPath = path.join(appDir, ".env");
+    if (fs.existsSync(envPath)) {
+      envText = fs.readFileSync(envPath, "utf8");
+    } else {
+      envText = "";
+    }
+  }
+
+  return {
+    ok: true,
+    project: {
+      ...summary,
+      last_logs: Array.isArray(meta.last_logs) ? meta.last_logs : [],
+      deployments: Array.isArray(meta.deployments) ? meta.deployments : [],
+      env_text: envText,
+      expose_cmd: summary?.port ? `ratel-tunnel expose ${clean.replace(/-/g, "_")} ${summary.port}` : null,
+    },
+  };
+}
+
+async function updateAppConfig(name, body) {
+  const clean = String(name || "").trim().toLowerCase();
+  if (!SLUG_RE.test(clean)) {
+    return { ok: false, status: 400, error: "Invalid project name" };
+  }
+  if (PROTECTED_APPS.has(clean)) {
+    return { ok: false, status: 403, error: `Protected system app '${clean}' cannot be modified` };
+  }
+
+  const appsDir = getAppsDir();
+  const appDir = path.resolve(appsDir, clean);
+  if (!appDir.startsWith(path.resolve(appsDir) + path.sep) || !fs.existsSync(appDir)) {
+    return { ok: false, status: 404, error: `Project '${clean}' not found` };
+  }
+
+  const existing = readDeployMeta(appDir) || { name: clean, source: "manual" };
+
+  let nextPort = existing.port || null;
+  if (body.port !== undefined && body.port !== null && body.port !== "" && body.port !== "auto") {
+    const p = parseInt(String(body.port), 10);
+    if (!Number.isFinite(p) || p < 1025 || p > 65535) {
+      return { ok: false, status: 400, error: "Port must be between 1025 and 65535" };
+    }
+    if (RESERVED_PORTS.has(p)) {
+      return { ok: false, status: 400, error: `Port ${p} is reserved` };
+    }
+    nextPort = p;
+  } else if (body.port === "auto" || body.port === "") {
+    const alloc = await allocatePort(clean, "auto", appsDir);
+    if (alloc.ok) nextPort = alloc.port;
+  }
+
+  const nextStack =
+    body.stack && ALLOWED_STACKS.has(String(body.stack)) ? String(body.stack) : existing.stack || "auto";
+  const nextTarget =
+    body.target && ALLOWED_TARGETS.has(String(body.target)) ? String(body.target) : existing.target || "auto";
+  const nextBranch = body.branch !== undefined ? String(body.branch).trim() : existing.branch || "main";
+  if (nextBranch && !BRANCH_RE.test(nextBranch)) {
+    return { ok: false, status: 400, error: "Invalid branch name" };
+  }
+  const nextSubdir =
+    body.subdir !== undefined
+      ? String(body.subdir).trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+      : existing.subdir || "";
+  if (nextSubdir && (nextSubdir.includes("..") || /[\s"'`$;|&<>]/.test(nextSubdir))) {
+    return { ok: false, status: 400, error: "Invalid subdirectory path" };
+  }
+
+  const nextRepoUrl =
+    body.repoUrl !== undefined ? String(body.repoUrl).trim() : existing.repo_url || null;
+  if (nextRepoUrl && !/^https?:\/\/[^\s"'`$;|&<>]+$/.test(nextRepoUrl)) {
+    return { ok: false, status: 400, error: "Invalid repository URL" };
+  }
+
+  const nextEntry = body.entry !== undefined ? String(body.entry).trim() : existing.entry || "";
+
+  if (typeof body.envText === "string") {
+    const cleaned = body.envText.trim();
+    const envPath = path.join(appDir, ".env");
+    if (cleaned) {
+      fs.writeFileSync(envPath, cleaned + "\n", "utf8");
+    } else if (fs.existsSync(envPath)) {
+      fs.rmSync(envPath, { force: true });
+    }
+  }
+
+  const updated = {
+    ...existing,
+    name: clean,
+    port: nextPort,
+    stack: nextStack,
+    mode: nextStack,
+    target: nextTarget,
+    branch: nextBranch,
+    subdir: nextSubdir,
+    entry: nextEntry,
+    repo_url: nextRepoUrl,
+    updated_at: new Date().toISOString(),
+  };
+  writeDeployMeta(appDir, updated);
+  return { ok: true, project: updated };
+}
+
+async function redeployApp(name, overrides = {}) {
+  const clean = String(name || "").trim().toLowerCase();
+  if (!SLUG_RE.test(clean)) {
+    return { ok: false, status: 400, error: "Invalid project name" };
+  }
+  if (PROTECTED_APPS.has(clean)) {
+    return { ok: false, status: 403, error: `Protected system app '${clean}' cannot be redeployed via web` };
+  }
+  const appsDir = getAppsDir();
+  const appDir = path.resolve(appsDir, clean);
+  const meta = readDeployMeta(appDir);
+  if (!meta?.repo_url) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Project has no saved GitHub repository URL. Upload a new archive/folder or set repo URL in Settings.",
+    };
+  }
+  return executeDeploy({
+    name: clean,
+    source: "github",
+    repoUrl: meta.repo_url,
+    branch: overrides.branch ?? meta.branch ?? "",
+    subdir: overrides.subdir ?? meta.subdir ?? "",
+    stack: overrides.stack ?? meta.stack ?? "auto",
+    target: overrides.target ?? meta.target ?? "auto",
+    port: overrides.port ?? meta.port ?? "auto",
+    entry: overrides.entry ?? meta.entry ?? "",
+    gitToken: overrides.gitToken || "",
+  });
+}
+
+function runAppAction(name, action) {
+  const clean = String(name || "").trim().toLowerCase();
+  if (!SLUG_RE.test(clean) || clean === "tunnel-manager") {
+    return { ok: false, status: 400, error: "Invalid service name" };
+  }
+  if (!["start", "stop", "restart"].includes(action)) {
+    return { ok: false, status: 400, error: "Invalid action (use start, stop, or restart)" };
+  }
+  if (PROTECTED_APPS.has(clean) && action === "stop") {
+    return { ok: false, status: 403, error: `Protected core service '${clean}' cannot be stopped from web` };
+  }
+  const res = runStep("pm2", [action, clean], { timeout: 10000 });
+  if (!res.ok) {
+    return { ok: false, status: 500, error: res.output || `pm2 ${action} failed` };
+  }
+  runStep("pm2", ["save"], { timeout: 10000 });
+  return { ok: true, service: clean, action, output: res.output };
 }
 
 async function executeDeploy(body) {
@@ -639,6 +857,51 @@ async function executeDeploy(body) {
   const logs = [];
   const stagingBase = fs.mkdtempSync(path.join(os.tmpdir(), `ratel-deploy-${cfg.name}-`));
   const backupBase = fs.mkdtempSync(path.join(os.tmpdir(), `ratel-backup-${cfg.name}-`));
+
+  let commitInfo = { commit_hash: null, commit_message: null };
+  let detectedStack = cfg.stack || "auto";
+  let existingHistory = [];
+
+  const saveOutcomeMeta = (status, errorMsg = null) => {
+    try {
+      if (!fs.existsSync(appDir)) return null;
+      const entryRecord = {
+        id: crypto.randomBytes(4).toString("hex"),
+        status,
+        stack: detectedStack,
+        port: assignedPort,
+        branch: cfg.branch || "main",
+        commit_hash: commitInfo.commit_hash,
+        commit_message: commitInfo.commit_message,
+        error: errorMsg,
+        created_at: new Date().toISOString(),
+      };
+      const deployments = [entryRecord, ...existingHistory].slice(0, 10);
+      const meta = {
+        name: cfg.name,
+        mode: detectedStack,
+        stack: detectedStack,
+        target: cfg.target || "auto",
+        port: assignedPort,
+        source: cfg.source,
+        repo_url: cfg.source === "github" ? cfg.repoUrl : null,
+        branch: cfg.branch || "main",
+        subdir: cfg.subdir || "",
+        entry: cfg.entry || "",
+        commit_hash: commitInfo.commit_hash,
+        commit_message: commitInfo.commit_message,
+        status,
+        last_error: errorMsg,
+        last_logs: logs.slice(-120),
+        deployments,
+        deployed_at: new Date().toISOString(),
+      };
+      writeDeployMeta(appDir, meta);
+      return meta;
+    } catch {
+      return null;
+    }
+  };
 
   try {
     let sourceRoot = stagingBase;
@@ -661,6 +924,7 @@ async function executeDeploy(body) {
         return { ok: false, status: 500, error: "Git clone failed", logs: [...logs, cloneRes.output] };
       }
       if (cloneRes.output) logs.push(cloneRes.output);
+      commitInfo = getGitCommitInfo(stagingBase);
     } else if (cfg.archiveBase64) {
       const extRes = extractArchive(stagingBase, cfg.archiveName, cfg.archiveBase64);
       if (!extRes.ok) {
@@ -685,10 +949,14 @@ async function executeDeploy(body) {
       logs.push(`Using directory: ${resolvedSub.autoSubdir}`);
     }
 
-    // Preserve .env and auth_info across redeploys
+    // Preserve .env, auth_info, and deployment history across redeploys
     fs.mkdirSync(appsDir, { recursive: true });
     const preserved = [];
     if (fs.existsSync(appDir)) {
+      const prevMeta = readDeployMeta(appDir);
+      if (Array.isArray(prevMeta?.deployments)) {
+        existingHistory = prevMeta.deployments;
+      }
       for (const keep of [".env", "auth_info"]) {
         const p = path.join(appDir, keep);
         if (fs.existsSync(p)) {
@@ -721,11 +989,13 @@ async function executeDeploy(body) {
       logs.push("Updated .env file");
     }
 
-    const detectedStack = detectStack(appDir, cfg.stack, cfg.target);
+    detectedStack = detectStack(appDir, cfg.stack, cfg.target);
     logs.push(`[2/5] Target: ${cfg.target} | Detected stack: ${detectedStack}`);
+    saveOutcomeMeta("building");
 
     const rtCheck = ensureRuntime(detectedStack, logs);
     if (!rtCheck.ok) {
+      saveOutcomeMeta("failed", rtCheck.error);
       return { ok: false, status: 500, error: rtCheck.error, logs };
     }
 
@@ -734,6 +1004,12 @@ async function executeDeploy(body) {
 
     let pm2Args = null;
     let pm2Env = { PORT: String(assignedPort) };
+
+    const failStep = (status, error, extraLog) => {
+      if (extraLog) logs.push(extraLog);
+      saveOutcomeMeta("failed", error);
+      return { ok: false, status, error, logs };
+    };
 
     if (detectedStack === "node-backend") {
       const pkgPath = path.join(appDir, "package.json");
@@ -750,20 +1026,13 @@ async function executeDeploy(body) {
           cwd: appDir,
           timeout: 180000,
         });
-        if (!npmRes.ok) {
-          return { ok: false, status: 500, error: "npm install failed", logs: [...logs, npmRes.output] };
-        }
+        if (!npmRes.ok) return failStep(500, "npm install failed", npmRes.output);
         logs.push("npm install completed");
       }
       const entry = detectBackendEntry(appDir, cfg.entry);
       const hasStart = Boolean(pkg?.scripts?.start);
       if (!entry && !hasStart) {
-        return {
-          ok: false,
-          status: 400,
-          error: "Could not detect Node.js entry file (server.js/index.js) or package.json start script",
-          logs,
-        };
+        return failStep(400, "Could not detect Node.js entry file (server.js/index.js) or package.json start script");
       }
       pm2Args = entry
         ? ["start", entry, "--name", cfg.name, "--cwd", appDir]
@@ -781,23 +1050,14 @@ async function executeDeploy(body) {
       let staticRoot = detectStaticRoot(appDir);
       if (!staticRoot && pkg?.scripts?.build) {
         const inst = runStep("npm", ["install", "--no-audit", "--no-fund"], { cwd: appDir, timeout: 180000 });
-        if (!inst.ok) {
-          return { ok: false, status: 500, error: "Frontend npm install failed", logs: [...logs, inst.output] };
-        }
+        if (!inst.ok) return failStep(500, "Frontend npm install failed", inst.output);
         const bld = runStep("npm", ["run", "build"], { cwd: appDir, timeout: 180000 });
-        if (!bld.ok) {
-          return { ok: false, status: 500, error: "Frontend build failed", logs: [...logs, bld.output] };
-        }
+        if (!bld.ok) return failStep(500, "Frontend build failed", bld.output);
         logs.push("Frontend build completed");
         staticRoot = detectStaticRoot(appDir);
       }
       if (!staticRoot) {
-        return {
-          ok: false,
-          status: 400,
-          error: "No index.html found in dist/, build/, public/, or root directory",
-          logs,
-        };
+        return failStep(400, "No index.html found in dist/, build/, public/, or root directory");
       }
       fs.writeFileSync(path.join(appDir, "_static_server.js"), STATIC_SERVER_TEMPLATE, "utf8");
       pm2Env.STATIC_ROOT = staticRoot;
@@ -816,22 +1076,13 @@ async function executeDeploy(body) {
             env: { DEBIAN_FRONTEND: "noninteractive" },
             timeout: 180000,
           });
-          if (!upd.ok) {
-            return { ok: false, status: 500, error: `apt-get update failed: ${upd.output}`, logs };
-          }
+          if (!upd.ok) return failStep(500, `apt-get update failed: ${upd.output}`);
           const aptRes = runStep(
             "apt-get",
             ["install", "-y", "-o", "Dpkg::Options::=--force-confold", ...pyPlan.aptPackages],
             { env: { DEBIAN_FRONTEND: "noninteractive" }, timeout: 600000 }
           );
-          if (!aptRes.ok) {
-            return {
-              ok: false,
-              status: 500,
-              error: `Failed to install Termux Python packages: ${aptRes.output}`,
-              logs,
-            };
-          }
+          if (!aptRes.ok) return failStep(500, `Failed to install Termux Python packages: ${aptRes.output}`);
           if (pyPlan.skippedForApt.length > 0) {
             logs.push(`[runtime] Using Termux apt wheels for: ${pyPlan.skippedForApt.join(", ")}`);
           }
@@ -842,9 +1093,7 @@ async function executeDeploy(body) {
         cwd: appDir,
         timeout: 60000,
       });
-      if (!venvRes.ok) {
-        return { ok: false, status: 500, error: "Failed to create Python venv", logs: [...logs, venvRes.output] };
-      }
+      if (!venvRes.ok) return failStep(500, "Failed to create Python venv", venvRes.output);
 
       const pipBin = path.join(venvDir, "bin", "pip");
       const pyBin = path.join(venvDir, "bin", "python");
@@ -856,9 +1105,7 @@ async function executeDeploy(body) {
           cwd: appDir,
           timeout: 300000,
         });
-        if (!pipRes.ok) {
-          return { ok: false, status: 500, error: "pip install failed", logs: [...logs, pipRes.output] };
-        }
+        if (!pipRes.ok) return failStep(500, "pip install failed", pipRes.output);
         logs.push("pip install completed");
       }
 
@@ -903,24 +1150,18 @@ async function executeDeploy(body) {
         pm2Env.FLASK_RUN_PORT = String(assignedPort);
         pm2Args = ["start", pyBin, "--name", cfg.name, "--cwd", appDir, "--", pyEntry];
       } else {
-        return { ok: false, status: 400, error: "No Python entry file (main.py/app.py/manage.py) found", logs };
+        return failStep(400, "No Python entry file (main.py/app.py/manage.py) found");
       }
     } else if (detectedStack === "go") {
       const buildRes = runStep("go", ["build", "-o", "app-bin", "."], { cwd: appDir, timeout: 300000 });
-      if (!buildRes.ok) {
-        return { ok: false, status: 500, error: "go build failed", logs: [...logs, buildRes.output] };
-      }
+      if (!buildRes.ok) return failStep(500, "go build failed", buildRes.output);
       logs.push("go build succeeded");
       pm2Args = ["start", "./app-bin", "--name", cfg.name, "--cwd", appDir];
     } else if (detectedStack === "rust") {
       const buildRes = runStep("cargo", ["build", "--release"], { cwd: appDir, timeout: 600000 });
-      if (!buildRes.ok) {
-        return { ok: false, status: 500, error: "cargo build --release failed", logs: [...logs, buildRes.output] };
-      }
+      if (!buildRes.ok) return failStep(500, "cargo build --release failed", buildRes.output);
       const binName = detectRustBinaryName(appDir);
-      if (!binName) {
-        return { ok: false, status: 500, error: "Compiled Rust binary not found in target/release", logs };
-      }
+      if (!binName) return failStep(500, "Compiled Rust binary not found in target/release");
       logs.push(`cargo build succeeded (${binName})`);
       pm2Args = ["start", path.join("target", "release", binName), "--name", cfg.name, "--cwd", appDir];
     } else if (detectedStack === "php") {
@@ -929,9 +1170,7 @@ async function executeDeploy(body) {
           cwd: appDir,
           timeout: 180000,
         });
-        if (!compRes.ok) {
-          return { ok: false, status: 500, error: "composer install failed", logs: [...logs, compRes.output] };
-        }
+        if (!compRes.ok) return failStep(500, "composer install failed", compRes.output);
       }
       const docRoot = fs.existsSync(path.join(appDir, "public", "index.php")) ? "public" : ".";
       pm2Args = [
@@ -951,24 +1190,12 @@ async function executeDeploy(body) {
 
     logs.push(`[4/5] Starting '${cfg.name}' via PM2 on port ${assignedPort}...`);
     const startRes = runStep("pm2", pm2Args, { cwd: appDir, env: pm2Env, timeout: 20000 });
-    if (!startRes.ok) {
-      return { ok: false, status: 500, error: "PM2 start failed", logs: [...logs, startRes.output] };
-    }
+    if (!startRes.ok) return failStep(500, "PM2 start failed", startRes.output);
     logs.push(startRes.output);
 
     runStep("pm2", ["save"], { timeout: 10000 });
-
-    const meta = {
-      name: cfg.name,
-      mode: detectedStack,
-      stack: detectedStack,
-      port: assignedPort,
-      source: cfg.source,
-      repo_url: cfg.source === "github" ? cfg.repoUrl : null,
-      deployed_at: new Date().toISOString(),
-    };
-    fs.writeFileSync(path.join(appDir, ".ratel-deploy.json"), JSON.stringify(meta, null, 2), "utf8");
     logs.push(`[5/5] Deploy complete. Local URL: http://127.0.0.1:${assignedPort}`);
+    const meta = saveOutcomeMeta("ready", null);
 
     return {
       ok: true,
@@ -1018,6 +1245,10 @@ module.exports = {
   allocatePort,
   detectStack,
   listDeployedApps,
+  getAppDetail,
+  updateAppConfig,
+  redeployApp,
+  runAppAction,
   executeDeploy,
   deleteDeployedApp,
 };

@@ -374,6 +374,17 @@ function getAllowedServicesList(pm2List = []) {
   for (const p of pm2List) {
     if (p?.name && SERVICE_SLUG_RE.test(p.name)) set.add(p.name);
   }
+  try {
+    if (fs.existsSync(APPS_DIR)) {
+      for (const entry of fs.readdirSync(APPS_DIR, { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name !== "tunnel-manager" && SERVICE_SLUG_RE.test(entry.name)) {
+          set.add(entry.name);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
   return Array.from(set);
 }
 
@@ -479,12 +490,39 @@ function getServiceLogs(service, lines = 50) {
     ...errLines.map((l) => `[ERR] ${l}`),
   ].slice(-clamped);
 
+  if (combined.length > 0) {
+    return {
+      ok: true,
+      service,
+      lines: clamped,
+      source: "files",
+      content: combined.join("\n"),
+    };
+  }
+
+  // Fallback to last deploy/build log from .ratel-deploy.json if no PM2 log exists yet
+  try {
+    const metaPath = path.join(APPS_DIR, service, ".ratel-deploy.json");
+    const meta = readJsonFile(metaPath);
+    if (Array.isArray(meta?.last_logs) && meta.last_logs.length > 0) {
+      return {
+        ok: true,
+        service,
+        lines: clamped,
+        source: "deploy-log",
+        content: meta.last_logs.slice(-clamped).join("\n"),
+      };
+    }
+  } catch {
+    // ignore
+  }
+
   return {
     ok: true,
     service,
     lines: clamped,
     source: "files",
-    content: combined.join("\n"),
+    content: "",
   };
 }
 

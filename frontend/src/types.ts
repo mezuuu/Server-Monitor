@@ -89,9 +89,9 @@ export interface OverviewResponse {
     sdcard: DiskStats | null;
   };
   pm2: Pm2Process[];
+  apps?: DeployedApp[];
   tunnels_updated_at?: string | null;
   tunnels: TunnelEntry[];
-  tasks: TaskItem[];
   controls?: {
     restart_enabled: boolean;
     deploy_enabled?: boolean;
@@ -112,11 +112,45 @@ export interface DeployedApp {
   name: string;
   protected: boolean;
   mode: string;
+  stack?: string;
+  target?: string;
   port: number | null;
   source: string;
+  repo_url?: string | null;
+  branch?: string;
+  subdir?: string;
+  entry?: string;
+  commit_hash?: string | null;
+  commit_message?: string | null;
+  status?: string;
+  last_error?: string | null;
   deployed_at: string | null;
   pm2_status: string;
+  pid?: number;
+  cpu?: number;
   mem_mb: number;
+  restarts?: number;
+  uptime_sec?: number;
+  public_url?: string | null;
+}
+
+export interface DeploymentRecord {
+  id: string;
+  status: string;
+  stack: string;
+  port: number;
+  branch: string;
+  commit_hash?: string | null;
+  commit_message?: string | null;
+  error?: string | null;
+  created_at: string;
+}
+
+export interface ProjectDetail extends DeployedApp {
+  last_logs: string[];
+  deployments: DeploymentRecord[];
+  env_text: string | null;
+  expose_cmd: string | null;
 }
 
 export interface DeployResponse {

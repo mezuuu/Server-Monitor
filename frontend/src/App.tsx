@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { DeployedApp, LogsResponse, OverviewResponse } from "./types";
 import { RingGauge, SemiGauge, TopBarsCard, WaveSparkCard } from "./components/Gauges";
 import { DeployPanel } from "./components/DeployPanel";
+import { ManagePanel } from "./components/ManagePanel";
 
 const POLL_MS = 2000;
 const TOKEN_KEY = "ratel_monitor_token";
@@ -15,7 +16,7 @@ const DEFAULT_SERVICES = [
 
 const BAR_COLOR_VARS = ["--bar-1", "--bar-2", "--bar-3", "--bar-4"];
 
-type TabKey = "metrics" | "deploy" | "logs" | "tasks";
+type TabKey = "metrics" | "deploy" | "manage" | "logs";
 
 function formatUptime(sec: number): string {
   const s = Math.max(0, Number(sec) || 0);
@@ -70,6 +71,7 @@ export default function App() {
   });
 
   const [activeTab, setActiveTab] = useState<TabKey>("metrics");
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [apps, setApps] = useState<DeployedApp[]>([]);
   const [loading, setLoading] = useState(true);
@@ -115,6 +117,7 @@ export default function App() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as OverviewResponse;
       setOverview(data);
+      if (Array.isArray(data.apps)) setApps(data.apps);
       setErrorMsg(null);
       setLastSynced(new Date().toLocaleTimeString());
     } catch (err) {
@@ -310,7 +313,6 @@ export default function App() {
     }));
 
   const tunnels = overview?.tunnels || [];
-  const tasks = overview?.tasks || [];
 
   return (
     <div className="app-shell">
@@ -384,8 +386,8 @@ export default function App() {
               [
                 ["metrics", "Metrics"],
                 ["deploy", "Deploy Server"],
+                ["manage", "Manage"],
                 ["logs", "Logs"],
-                ["tasks", "Tasks"],
               ] as [TabKey, string][]
             ).map(([key, label]) => (
               <button
@@ -396,7 +398,8 @@ export default function App() {
                 className={`nd-tab ${activeTab === key ? "nd-tab-active" : ""}`}
                 onClick={() => {
                   setActiveTab(key);
-                  if (key === "deploy") void fetchApps();
+                  if (key === "manage") setSelectedProject(null);
+                  if (key === "deploy" || key === "manage") void fetchApps();
                 }}
               >
                 {label}
@@ -625,49 +628,98 @@ export default function App() {
                 <div className="panel-head-row">
                   <div>
                     <h2 id="pm2-heading" className="nd-section-heading">
-                      PM2 Services
+                      Projects &amp; Services
                     </h2>
                     <p className="nd-sub">
-                      {loading ? "Checking PM2..." : `${onlineCount} of ${pm2List.length} services online`}
+                      {loading
+                        ? "Checking services..."
+                        : `${onlineCount} online · ${apps.length} projects in ~/apps`}
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setSelectedProject(null);
+                      setActiveTab("manage");
+                    }}
+                  >
+                    Manage All
+                  </button>
                 </div>
 
                 {loading ? (
-                  <div className="state-box">Loading PM2 processes...</div>
-                ) : pm2List.length === 0 ? (
-                  <div className="state-box">No PM2 processes reported.</div>
+                  <div className="state-box">Loading projects &amp; services...</div>
+                ) : apps.length === 0 && pm2List.length === 0 ? (
+                  <div className="state-box">No services or projects found.</div>
                 ) : (
                   <div className="table-wrap">
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th scope="col">Service</th>
+                          <th scope="col">Project / Service</th>
                           <th scope="col">Status</th>
-                          <th scope="col">CPU</th>
+                          <th scope="col">Port / Stack</th>
                           <th scope="col">RAM</th>
-                          <th scope="col">Restarts</th>
                           <th scope="col">Actions</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {pm2List.map((p) => {
-                          const isBusy = restartingSvc === p.name;
+                        {(apps.length > 0
+                          ? apps.filter((a) => a.name !== "tunnel-manager")
+                          : pm2List.map((p) => ({
+                              name: p.name,
+                              status: p.status === "online" ? "ready" : p.status,
+                              pm2_status: p.status,
+                              port: null,
+                              stack: "pm2",
+                              mem_mb: p.mem_mb,
+                              protected: false,
+                              mode: "pm2",
+                              source: "pm2",
+                              deployed_at: null,
+                            }))
+                        ).map((item) => {
+                          const effStatus =
+                            item.pm2_status === "online" ? "online" : item.status || item.pm2_status;
+                          const isBusy = restartingSvc === item.name;
                           return (
-                            <tr key={p.name}>
-                              <td className="mono">{p.name}</td>
+                            <tr key={item.name}>
                               <td>
-                                <StatusBadge status={p.status} />
+                                <button
+                                  type="button"
+                                  className="link-btn mono"
+                                  onClick={() => {
+                                    setSelectedProject(item.name);
+                                    setActiveTab("manage");
+                                  }}
+                                >
+                                  {item.name}
+                                </button>
                               </td>
-                              <td className="mono">{p.cpu}%</td>
-                              <td className="mono">{p.mem_mb} MB</td>
-                              <td className="mono">{p.restarts}</td>
+                              <td>
+                                <StatusBadge status={effStatus} />
+                              </td>
+                              <td className="mono">
+                                {item.port ? `:${item.port}` : "-"} · {item.stack || item.mode}
+                              </td>
+                              <td className="mono">{item.mem_mb} MB</td>
                               <td>
                                 <div className="row-btns">
                                   <button
                                     type="button"
                                     className="btn btn-secondary btn-sm"
-                                    onClick={() => handleInspectLogs(p.name)}
+                                    onClick={() => {
+                                      setSelectedProject(item.name);
+                                      setActiveTab("manage");
+                                    }}
+                                  >
+                                    Overview
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => handleInspectLogs(item.name)}
                                   >
                                     Logs
                                   </button>
@@ -675,16 +727,9 @@ export default function App() {
                                     type="button"
                                     className="btn btn-secondary btn-sm"
                                     disabled={!controlsEnabled || !savedToken || isBusy}
-                                    title={
-                                      !controlsEnabled
-                                        ? "MONITOR_TOKEN unset on server"
-                                        : !savedToken
-                                          ? "Unlock Monitor Token first"
-                                          : `Restart ${p.name}`
-                                    }
-                                    onClick={() => void handleRestart(p.name)}
+                                    onClick={() => void handleRestart(item.name)}
                                   >
-                                    {isBusy ? "Restarting..." : "Restart"}
+                                    {isBusy ? "..." : "Restart"}
                                   </button>
                                 </div>
                               </td>
@@ -773,6 +818,22 @@ export default function App() {
           />
         )}
 
+        {activeTab === "manage" && (
+          <ManagePanel
+            apps={apps}
+            selectedProject={selectedProject}
+            onSelectProject={setSelectedProject}
+            token={savedToken}
+            onOpenToken={() => setTokenOpen(true)}
+            onTokenConsumed={handleClearToken}
+            onRefresh={() => {
+              void fetchOverview();
+              void fetchApps();
+            }}
+            onGoToDeploy={() => setActiveTab("deploy")}
+          />
+        )}
+
         {activeTab === "logs" && (
           <section aria-labelledby="logs-heading" className="nd-card">
             <div className="panel-head-row">
@@ -830,47 +891,6 @@ export default function App() {
             <pre className="log-output" tabIndex={0}>
               {logContent}
             </pre>
-          </section>
-        )}
-
-        {activeTab === "tasks" && (
-          <section aria-labelledby="tasks-heading" className="nd-card">
-            <div className="panel-head-row">
-              <div>
-                <h2 id="tasks-heading" className="nd-section-heading">
-                  Coordination Tasks
-                </h2>
-                <p className="nd-sub">Read-only view from /sdcard/Server/TASK_PROGRESS.json</p>
-              </div>
-            </div>
-            {tasks.length === 0 ? (
-              <div className="state-box">No coordination tasks file found.</div>
-            ) : (
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">ID</th>
-                      <th scope="col">Owner</th>
-                      <th scope="col">Task</th>
-                      <th scope="col">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {tasks.map((t, i) => (
-                      <tr key={t.id || i}>
-                        <td className="mono">{t.id || "-"}</td>
-                        <td>{t.owner || "-"}</td>
-                        <td>{t.title || "-"}</td>
-                        <td>
-                          <StatusBadge status={t.status} />
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
           </section>
         )}
       </main>

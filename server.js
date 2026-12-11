@@ -11,6 +11,10 @@ const {
 } = require("./src/monitor");
 const {
   listDeployedApps,
+  getAppDetail,
+  updateAppConfig,
+  redeployApp,
+  runAppAction,
   executeDeploy,
   deleteDeployedApp,
 } = require("./src/deployer");
@@ -92,6 +96,10 @@ function createAppServer(deps = {}) {
   const logsFn = deps.getServiceLogs || getServiceLogs;
   const restartFn = deps.restartService || restartService;
   const listAppsFn = deps.listDeployedApps || listDeployedApps;
+  const appDetailFn = deps.getAppDetail || getAppDetail;
+  const updateAppConfigFn = deps.updateAppConfig || updateAppConfig;
+  const redeployAppFn = deps.redeployApp || redeployApp;
+  const appActionFn = deps.runAppAction || runAppAction;
   const deployFn = deps.executeDeploy || executeDeploy;
   const deleteAppFn = deps.deleteDeployedApp || deleteDeployedApp;
   const tokenFile = deps.tokenFile;
@@ -106,7 +114,9 @@ function createAppServer(deps = {}) {
     }
 
     if (method === "GET" && pathname === "/api/overview") {
-      return sendJson(res, 200, overviewFn());
+      const overview = overviewFn();
+      overview.apps = listAppsFn(overview.pm2 || [], overview.tunnels || []);
+      return sendJson(res, 200, overview);
     }
 
     if (method === "GET" && pathname.startsWith("/api/logs/")) {
@@ -131,8 +141,88 @@ function createAppServer(deps = {}) {
       const overview = overviewFn();
       return sendJson(res, 200, {
         ok: true,
-        apps: listAppsFn(overview.pm2 || []),
+        apps: listAppsFn(overview.pm2 || [], overview.tunnels || []),
       });
+    }
+
+    const appDetailMatch = pathname.match(/^\/api\/apps\/([^/]+)$/);
+    if (method === "GET" && appDetailMatch) {
+      const appName = decodeURIComponent(appDetailMatch[1]);
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      const overview = overviewFn();
+      const result = appDetailFn(appName, overview.pm2 || [], overview.tunnels || [], authCheck.ok);
+      if (!result.ok) {
+        return sendJson(res, result.status || 404, { error: result.error });
+      }
+      return sendJson(res, 200, result);
+    }
+
+    const appConfigMatch = pathname.match(/^\/api\/apps\/([^/]+)\/config$/);
+    if (method === "PUT" && appConfigMatch) {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { error: authCheck.error });
+      }
+      try {
+        const appName = decodeURIComponent(appConfigMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await updateAppConfigFn(appName, body);
+        if (!result.ok) {
+          return sendJson(res, result.status || 400, result);
+        }
+        return sendJson(res, 200, result);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+    }
+
+    const appRedeployMatch = pathname.match(/^\/api\/apps\/([^/]+)\/redeploy$/);
+    if (method === "POST" && appRedeployMatch) {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { error: authCheck.error });
+      }
+      try {
+        const appName = decodeURIComponent(appRedeployMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await redeployAppFn(appName, body);
+        if (!result.ok) {
+          return sendJson(res, result.status || 400, result);
+        }
+        if (authCheck.role === "deploy" && authCheck.tokenId) {
+          consumeDeployToken(authCheck.tokenId, appName, tokenFile);
+          result.token_consumed = true;
+        } else {
+          result.token_consumed = false;
+        }
+        return sendJson(res, 200, result);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+    }
+
+    const appActionMatch = pathname.match(/^\/api\/apps\/([^/]+)\/action$/);
+    if (method === "POST" && appActionMatch) {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { error: authCheck.error });
+      }
+      try {
+        const appName = decodeURIComponent(appActionMatch[1]);
+        const body = await readJsonBody(req);
+        if (appName === "server-monitor" && body.action === "restart" && !deps.runAppAction) {
+          sendJson(res, 202, { ok: true, service: appName, message: "Restarting server-monitor..." });
+          setTimeout(() => appActionFn(appName, "restart"), 200);
+          return;
+        }
+        const result = appActionFn(appName, body.action);
+        if (!result.ok) {
+          return sendJson(res, result.status || 400, result);
+        }
+        return sendJson(res, 200, result);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
     }
 
     if (method === "POST" && pathname === "/api/deploy") {

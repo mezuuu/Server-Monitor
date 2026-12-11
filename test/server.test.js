@@ -14,6 +14,8 @@ const {
   detectDjangoWsgi,
   detectStack,
   allocatePort,
+  updateAppConfig,
+  getAppDetail,
 } = require("../src/deployer");
 const { createGistSync } = require("../src/gistSync");
 const { addDeployToken, readTokenStore } = require("../src/tokens");
@@ -426,6 +428,46 @@ describe("root vs one-time deploy tokens", () => {
       assert.equal(store[0].used_for, "app-one");
     } finally {
       fs.rmSync(tmpTokens, { force: true });
+    }
+  });
+});
+
+describe("project manage detail and settings", () => {
+  it("reads project detail and updates config + .env safely", async () => {
+    const tmpApps = fs.mkdtempSync(path.join(os.tmpdir(), "manage-apps-"));
+    const prevAppsDir = process.env.APPS_DIR;
+    process.env.APPS_DIR = tmpApps;
+
+    try {
+      const projDir = path.join(tmpApps, "demo-proj");
+      fs.mkdirSync(projDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(projDir, ".ratel-deploy.json"),
+        JSON.stringify({ name: "demo-proj", stack: "python", port: 4105, status: "ready", source: "github" })
+      );
+
+      const upd = await updateAppConfig("demo-proj", {
+        port: 4110,
+        target: "backend",
+        branch: "develop",
+        envText: "DEBUG=false\nPORT=4110",
+      });
+      assert.equal(upd.ok, true);
+      assert.equal(upd.project.port, 4110);
+      assert.equal(upd.project.branch, "develop");
+
+      const detail = getAppDetail("demo-proj", [], [], true);
+      assert.equal(detail.ok, true);
+      assert.equal(detail.project.port, 4110);
+      assert.match(detail.project.env_text, /DEBUG=false/);
+
+      const coreBlocked = await updateAppConfig("wa-bot", { port: 4200 });
+      assert.equal(coreBlocked.ok, false);
+      assert.equal(coreBlocked.status, 403);
+    } finally {
+      if (prevAppsDir === undefined) delete process.env.APPS_DIR;
+      else process.env.APPS_DIR = prevAppsDir;
+      fs.rmSync(tmpApps, { recursive: true, force: true });
     }
   });
 });
