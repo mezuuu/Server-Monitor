@@ -5,6 +5,8 @@ const crypto = require("crypto");
 const DEFAULT_TOKEN_FILE =
   process.env.DEPLOY_TOKENS_FILE || path.join(__dirname, "..", ".deploy-tokens.json");
 
+const ROOT_ONLY_PROJECTS = new Set(["wa-bot", "server-monitor", "tunnel-manager"]);
+
 const DEFAULT_PERMISSIONS = {
   can_deploy: true,
   can_redeploy: true,
@@ -204,6 +206,13 @@ function verifyTokenRole(req, opts = {}) {
       };
     }
   } else if (action && ACTION_PERMISSION_MAP[action]) {
+    if (targetApp && ROOT_ONLY_PROJECTS.has(targetApp)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Root token required to manage '${targetApp}'.`,
+      };
+    }
     if (!match.bound_project || !targetApp || match.bound_project !== targetApp) {
       return {
         ok: false,

@@ -6,8 +6,8 @@ const crypto = require("crypto");
 const { execFileSync } = require("child_process");
 const { verifyLocalHttp, probeAppPreview } = require("./healthCheck");
 
-const PROTECTED_APPS = new Set(["wa-bot", "server-monitor", "tunnel-manager"]);
-const RESERVED_PORTS = new Set([3000, 7860, 8022]);
+const PROTECTED_APPS = new Set(["server-monitor", "tunnel-manager"]);
+const RESERVED_PORTS = new Set([3000, 8022]);
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const BRANCH_RE = /^[a-zA-Z0-9._/-]{1,64}$/;
 const HEALTH_PATH_RE = /^\/[a-zA-Z0-9._/?&=%-]{0,120}$/;
@@ -225,7 +225,7 @@ function getUsedPortsFromApps(appsDir) {
       );
       if (Number.isFinite(meta?.port)) used.add(meta.port);
     } catch {
-      // ignore
+      if (entry.name === "wa-bot") used.add(7860);
     }
   }
   return used;

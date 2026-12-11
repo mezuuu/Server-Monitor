@@ -373,9 +373,15 @@ function createAppServer(deps = {}) {
       }
       try {
         const body = await readJsonBody(req);
-        // Prevent non-root scoped tokens from overwriting an existing project owned by Root or another token
+        // Prevent non-root scoped tokens from overwriting an existing project or deploying root-only apps
         if (authCheck.role !== "root" && body?.name) {
           const cleanName = String(body.name).trim().toLowerCase();
+          if (cleanName === "wa-bot") {
+            return sendJson(res, 403, {
+              ok: false,
+              error: "Only the Root admin can deploy or manage 'wa-bot'.",
+            });
+          }
           const appsDir = process.env.APPS_DIR || path.join(os.homedir(), "apps");
           const targetDir = path.resolve(appsDir, cleanName);
           if (

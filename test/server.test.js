@@ -96,7 +96,7 @@ describe("monitor parsers", () => {
 describe("deploy request validation", () => {
   it("blocks protected system apps and reserved ports", () => {
     const r1 = validateDeployRequest({
-      name: "wa-bot",
+      name: "server-monitor",
       mode: "backend",
       port: 4000,
       source: "github",
@@ -108,7 +108,7 @@ describe("deploy request validation", () => {
     const r2 = validateDeployRequest({
       name: "my-api",
       mode: "backend",
-      port: 7860,
+      port: 3000,
       source: "github",
       repoUrl: "https://github.com/user/repo.git",
     });
@@ -465,9 +465,17 @@ describe("project manage detail and settings", () => {
       assert.equal(detail.project.port, 4110);
       assert.match(detail.project.env_text, /DEBUG=false/);
 
-      const coreBlocked = await updateAppConfig("wa-bot", { port: 4200 });
+      const coreBlocked = await updateAppConfig("server-monitor", { port: 4200 });
       assert.equal(coreBlocked.ok, false);
       assert.equal(coreBlocked.status, 403);
+
+      // wa-bot is treated as a normal app (not core), configurable by Root including port 7860
+      fs.mkdirSync(path.join(tmpApps, "wa-bot"), { recursive: true });
+      const waUpd = await updateAppConfig("wa-bot", { port: 7860, description: "WhatsApp Bot" });
+      assert.equal(waUpd.ok, true);
+      assert.equal(waUpd.project.port, 7860);
+      const waDetail = getAppDetail("wa-bot", [], [], true);
+      assert.equal(waDetail.project.protected, false);
     } finally {
       if (prevAppsDir === undefined) delete process.env.APPS_DIR;
       else process.env.APPS_DIR = prevAppsDir;
@@ -792,6 +800,14 @@ describe("universal buildpack diagnostics & healthCheck", () => {
         headers: { Authorization: `Bearer ${userTok}` },
       });
       assert.equal(otherDel.status, 403);
+
+      // 7b. Non-root token can NEVER configure, deploy, or touch wa-bot (Root-only)
+      const waCfgByUser = await fetch(`${base}/api/apps/wa-bot/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userTok}` },
+        body: JSON.stringify({ description: "nope" }),
+      });
+      assert.equal(waCfgByUser.status, 403);
 
       // 8. Root toggles can_edit_config=false -> scoped token immediately blocked from editing own config
       const updPerm = await fetch(`${base}/api/tokens/${tokId}`, {
