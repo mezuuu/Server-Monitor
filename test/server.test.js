@@ -9,6 +9,7 @@ const {
 } = require("../src/monitor");
 const { validateDeployRequest } = require("../src/deployer");
 const { createGistSync } = require("../src/gistSync");
+const { addDeployToken, readTokenStore } = require("../src/tokens");
 const redirectHandler = require("../redirect-vercel/api/index");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -263,6 +264,73 @@ describe("gist sync and vercel redirect", () => {
     } finally {
       globalThis.fetch = origFetch;
       delete process.env.GIST_ID;
+    }
+  });
+});
+
+describe("root vs one-time deploy tokens", () => {
+  it("consumes 1x deploy token after deploy while keeping root token reusable", async () => {
+    const tmpTokens = path.join(os.tmpdir(), `deploy-tokens-${Date.now()}.json`);
+    process.env.MONITOR_TOKEN = "root-master-token";
+    const added = addDeployToken("once-pass-123", tmpTokens);
+    assert.equal(added.ok, true);
+
+    const base = await startTestServer({
+      tokenFile: tmpTokens,
+      executeDeploy: (b) => ({ ok: true, app: { name: b.name } }),
+      restartService: (svc) => ({ ok: true, service: svc }),
+    });
+
+    try {
+      // 1x deploy token fails on restart (root-only)
+      const restartWithDeploy = await fetch(`${base}/api/services/wa-bot/restart`, {
+        method: "POST",
+        headers: { Authorization: "Bearer once-pass-123" },
+      });
+      assert.equal(restartWithDeploy.status, 403);
+
+      // 1x deploy token succeeds once on deploy
+      const d1 = await fetch(`${base}/api/deploy`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer once-pass-123",
+        },
+        body: JSON.stringify({ name: "app-one" }),
+      });
+      assert.equal(d1.status, 200);
+      const b1 = await d1.json();
+      assert.equal(b1.token_consumed, true);
+
+      // Same 1x deploy token is rejected on second deploy
+      const d2 = await fetch(`${base}/api/deploy`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer once-pass-123",
+        },
+        body: JSON.stringify({ name: "app-two" }),
+      });
+      assert.equal(d2.status, 403);
+
+      // Root token still works repeatedly for both deploy and restart
+      const dRoot = await fetch(`${base}/api/deploy`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer root-master-token",
+        },
+        body: JSON.stringify({ name: "app-three" }),
+      });
+      assert.equal(dRoot.status, 200);
+      const bRoot = await dRoot.json();
+      assert.equal(bRoot.token_consumed, false);
+
+      const store = readTokenStore(tmpTokens);
+      assert.equal(store[0].used, true);
+      assert.equal(store[0].used_for, "app-one");
+    } finally {
+      fs.rmSync(tmpTokens, { force: true });
     }
   });
 });

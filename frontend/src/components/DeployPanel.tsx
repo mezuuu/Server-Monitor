@@ -6,6 +6,7 @@ interface DeployPanelProps {
   token: string;
   deployEnabled: boolean;
   onOpenToken: () => void;
+  onTokenConsumed: () => void;
   onRefresh: () => void;
   onInspectLogs: (serviceName: string) => void;
 }
@@ -27,6 +28,7 @@ export function DeployPanel({
   token,
   deployEnabled,
   onOpenToken,
+  onTokenConsumed,
   onRefresh,
   onInspectLogs,
 }: DeployPanelProps) {
@@ -132,6 +134,9 @@ export function DeployPanel({
       const data = (await res.json()) as DeployResponse;
       setResult(data);
       if (data.ok) {
+        if (data.token_consumed) {
+          onTokenConsumed();
+        }
         onRefresh();
       }
     } catch (err) {

@@ -124,6 +124,7 @@ export interface DeployResponse {
   error?: string;
   local_url?: string;
   expose_cmd?: string;
+  token_consumed?: boolean;
   logs?: string[];
   app?: {
     name: string;

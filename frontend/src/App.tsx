@@ -79,6 +79,9 @@ export default function App() {
 
   const [tokenOpen, setTokenOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [tokenChecking, setTokenChecking] = useState(false);
+  const [tokenRole, setTokenRole] = useState<"root" | "deploy" | null>(null);
   const [savedToken, setSavedToken] = useState<string>(() => {
     try {
       return sessionStorage.getItem(TOKEN_KEY) || "";
@@ -148,18 +151,36 @@ export default function App() {
     if (!next) void fetchOverview();
   };
 
-  const handleSaveToken = (e: FormEvent) => {
+  const handleSaveToken = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = tokenInput.trim();
     if (!trimmed) return;
+    setTokenChecking(true);
+    setTokenError(null);
     try {
-      sessionStorage.setItem(TOKEN_KEY, trimmed);
-    } catch {
-      // ignore
+      const res = await fetch("/api/auth/check", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${trimmed}` },
+      });
+      const data = (await res.json()) as { ok?: boolean; role?: "root" | "deploy"; error?: string };
+      if (!res.ok || !data.ok) {
+        setTokenError(data.error || "Invalid token");
+        return;
+      }
+      try {
+        sessionStorage.setItem(TOKEN_KEY, trimmed);
+      } catch {
+        // ignore
+      }
+      setSavedToken(trimmed);
+      setTokenRole(data.role || "deploy");
+      setTokenInput("");
+      setTokenOpen(false);
+    } catch (err) {
+      setTokenError(err instanceof Error ? err.message : "Failed to verify token");
+    } finally {
+      setTokenChecking(false);
     }
-    setSavedToken(trimmed);
-    setTokenInput("");
-    setTokenOpen(false);
   };
 
   const handleClearToken = () => {
@@ -169,6 +190,8 @@ export default function App() {
       // ignore
     }
     setSavedToken("");
+    setTokenRole(null);
+    setTokenError(null);
     setTokenInput("");
   };
 
@@ -337,7 +360,11 @@ export default function App() {
               aria-controls="token-drawer"
               onClick={() => setTokenOpen((o) => !o)}
             >
-              {savedToken ? "Token Active" : "Monitor Token"}
+              {savedToken
+                ? tokenRole === "root"
+                  ? "Root Token"
+                  : "1x Deploy Token"
+                : "Monitor Token"}
             </button>
 
             <button
@@ -405,13 +432,13 @@ export default function App() {
                 id="monitor-token-input"
                 type="password"
                 className="input"
-                placeholder="Paste MONITOR_TOKEN from ~/apps/server-monitor/.env"
+                placeholder="Paste root token or 1x deploy token (termux server token)"
                 autoComplete="off"
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value)}
               />
-              <button type="submit" className="btn btn-live btn-sm">
-                Unlock
+              <button type="submit" className="btn btn-live btn-sm" disabled={tokenChecking}>
+                {tokenChecking ? "Checking..." : "Unlock"}
               </button>
               {savedToken && (
                 <button type="button" className="btn btn-secondary btn-sm" onClick={handleClearToken}>
@@ -419,6 +446,7 @@ export default function App() {
                 </button>
               )}
             </div>
+            {tokenError && <p className="nd-sub" style={{ color: "var(--err-ink)" }}>{tokenError}</p>}
           </form>
         )}
 
@@ -736,6 +764,7 @@ export default function App() {
             token={savedToken}
             deployEnabled={deployEnabled}
             onOpenToken={() => setTokenOpen(true)}
+            onTokenConsumed={handleClearToken}
             onRefresh={() => {
               void fetchOverview();
               void fetchApps();

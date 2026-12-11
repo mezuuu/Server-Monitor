@@ -1,7 +1,6 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
 const {
   loadEnvFile,
   startSampler,
@@ -16,6 +15,7 @@ const {
   deleteDeployedApp,
 } = require("./src/deployer");
 const { createGistSync } = require("./src/gistSync");
+const { verifyTokenRole, consumeDeployToken } = require("./src/tokens");
 
 loadEnvFile(path.join(__dirname, ".env"));
 
@@ -66,27 +66,6 @@ function readJsonBody(req) {
   });
 }
 
-function verifyToken(req) {
-  const expected = process.env.MONITOR_TOKEN || "";
-  if (!expected) {
-    return { ok: false, status: 403, error: "Control disabled: MONITOR_TOKEN not configured on host" };
-  }
-  const auth = req.headers["authorization"] || "";
-  const headerToken = req.headers["x-monitor-token"] || "";
-  const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : String(headerToken).trim();
-
-  if (!provided) {
-    return { ok: false, status: 401, error: "Authentication token required" };
-  }
-
-  const expectedBuf = Buffer.from(expected, "utf8");
-  const providedBuf = Buffer.from(provided, "utf8");
-  if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
-    return { ok: false, status: 403, error: "Invalid authentication token" };
-  }
-  return { ok: true };
-}
-
 function serveStatic(res, reqPath) {
   const safeRel = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");
   const resolved = path.resolve(PUBLIC_DIR, safeRel);
@@ -115,6 +94,7 @@ function createAppServer(deps = {}) {
   const listAppsFn = deps.listDeployedApps || listDeployedApps;
   const deployFn = deps.executeDeploy || executeDeploy;
   const deleteAppFn = deps.deleteDeployedApp || deleteDeployedApp;
+  const tokenFile = deps.tokenFile;
 
   return http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
@@ -139,6 +119,14 @@ function createAppServer(deps = {}) {
       return sendJson(res, 200, result);
     }
 
+    if (method === "POST" && pathname === "/api/auth/check") {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { ok: false, error: authCheck.error });
+      }
+      return sendJson(res, 200, { ok: true, role: authCheck.role });
+    }
+
     if (method === "GET" && pathname === "/api/deploy/apps") {
       const overview = overviewFn();
       return sendJson(res, 200, {
@@ -148,7 +136,7 @@ function createAppServer(deps = {}) {
     }
 
     if (method === "POST" && pathname === "/api/deploy") {
-      const authCheck = verifyToken(req);
+      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
@@ -158,6 +146,12 @@ function createAppServer(deps = {}) {
         if (!result.ok) {
           return sendJson(res, result.status || 400, result);
         }
+        if (authCheck.role === "deploy" && authCheck.tokenId) {
+          consumeDeployToken(authCheck.tokenId, result.app?.name || body.name, tokenFile);
+          result.token_consumed = true;
+        } else {
+          result.token_consumed = false;
+        }
         return sendJson(res, 200, result);
       } catch (err) {
         return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
@@ -166,7 +160,7 @@ function createAppServer(deps = {}) {
 
     const deleteAppMatch = pathname.match(/^\/api\/deploy\/apps\/([^/]+)$/);
     if (method === "DELETE" && deleteAppMatch) {
-      const authCheck = verifyToken(req);
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }
@@ -180,7 +174,7 @@ function createAppServer(deps = {}) {
 
     const restartMatch = pathname.match(/^\/api\/services\/([^/]+)\/restart$/);
     if (method === "POST" && restartMatch) {
-      const authCheck = verifyToken(req);
+      const authCheck = verifyTokenRole(req, { allowDeployToken: false, tokenFile });
       if (!authCheck.ok) {
         return sendJson(res, authCheck.status, { error: authCheck.error });
       }

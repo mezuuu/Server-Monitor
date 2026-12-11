@@ -3,5 +3,6 @@ frontend/node_modules/
 redirect-vercel/node_modules/
 .env
 .env.local
+.deploy-tokens.json
 .vercel
 *.log
