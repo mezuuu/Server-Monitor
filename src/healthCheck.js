@@ -52,6 +52,9 @@ function inspectResponseBody(status, body) {
   if (/Fatal error:|Uncaught Error:|Parse error:/i.test(sample)) {
     warnings.push("PHP/runtime fatal error detected in response output");
   }
+  if (/(?:<b>)?(?:Deprecated|Warning|Notice)(?:<\/b>)?:\s[^\n<]{3,}\sin\s(?:<b>)?\/[^\n<]+/i.test(sample)) {
+    warnings.push("PHP deprecation/warning/notice leaked into HTTP response output");
+  }
   if (/SQLSTATE\[/i.test(sample)) {
     warnings.push("Database connection/query error (SQLSTATE) detected in response");
   }

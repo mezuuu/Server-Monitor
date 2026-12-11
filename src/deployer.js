@@ -100,7 +100,11 @@ http.createServer((req, res) => {
 `;
 
 // Universal PHP reverse-proxy router: honors X-Forwarded-Proto from Cloudflare Tunnel
+// and suppresses PHP 8.5+ deprecation/warning leaks into HTML output
 const PHP_ROUTER_TEMPLATE = `<?php
+ini_set('display_errors', '0');
+ini_set('display_startup_errors', '0');
+error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 if (
     (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https') ||
     (!empty($_SERVER['HTTP_CF_VISITOR']) && strpos($_SERVER['HTTP_CF_VISITOR'], '"https"') !== false)
@@ -1401,7 +1405,7 @@ async function executeDeploy(body) {
         if (fs.existsSync(envPath)) {
           let envContent = fs.readFileSync(envPath, "utf8");
           if (/^APP_KEY=\s*$/m.test(envContent)) {
-            const keyGen = runStep("php", ["artisan", "key:generate", "--force"], {
+            const keyGen = runStep("php", ["-d", "error_reporting=24575", "artisan", "key:generate", "--force"], {
               cwd: appDir,
               timeout: 15000,
             });
@@ -1412,6 +1416,15 @@ async function executeDeploy(body) {
           }
           if (createdFromExample && !cfg.envText.trim()) {
             let changed = false;
+            if (/^APP_ENV=local\b/m.test(envContent)) {
+              envContent = envContent.replace(/^APP_ENV=local\b/m, "APP_ENV=production");
+              changed = true;
+            }
+            if (/^APP_DEBUG=true\b/m.test(envContent)) {
+              envContent = envContent.replace(/^APP_DEBUG=true\b/m, "APP_DEBUG=false");
+              changed = true;
+              logs.push("Set APP_ENV=production and APP_DEBUG=false for safe public hosting");
+            }
             const mysqlUp = await isLocalPortOpen(3306);
             if (/^DB_CONNECTION=mysql\b/m.test(envContent) && !mysqlUp) {
               const dbDir = path.join(appDir, "database");
@@ -1432,12 +1445,12 @@ async function executeDeploy(body) {
             if (changed) fs.writeFileSync(envPath, envContent, "utf8");
           }
         }
-        const mig = runStep("php", ["artisan", "migrate", "--force", "--seed"], {
+        const mig = runStep("php", ["-d", "error_reporting=24575", "artisan", "migrate", "--force", "--seed"], {
           cwd: appDir,
           timeout: 60000,
         });
         if (mig.ok) logs.push("Ran php artisan migrate --force --seed");
-        runStep("php", ["artisan", "storage:link"], { cwd: appDir, timeout: 15000 });
+        runStep("php", ["-d", "error_reporting=24575", "artisan", "storage:link"], { cwd: appDir, timeout: 15000 });
       }
 
       const docRoot = fs.existsSync(path.join(appDir, "public", "index.php")) ? "public" : ".";
@@ -1453,6 +1466,8 @@ async function executeDeploy(body) {
         "--",
         "-d",
         "display_errors=0",
+        "-d",
+        "display_startup_errors=0",
         "-d",
         "error_reporting=24575",
         "-S",

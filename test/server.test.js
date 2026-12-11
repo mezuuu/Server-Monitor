@@ -490,6 +490,12 @@ describe("universal buildpack diagnostics & healthCheck", () => {
     const w4 = inspectResponseBody(400, "DisallowedHost at /");
     assert.ok(w4.some((w) => /DisallowedHost/i.test(w)));
 
+    const w5 = inspectResponseBody(
+      200,
+      "<br />\n<b>Deprecated</b>:  Constant PDO::MYSQL_ATTR_SSL_CA is deprecated since 8.5 in <b>/data/apps/demo/config/database.php</b> on line <b>62</b><br />\n<!DOCTYPE html>"
+    );
+    assert.ok(w5.some((w) => /deprecation\/warning\/notice/i.test(w)));
+
     const ok = inspectResponseBody(200, "<html><head><link href='/app.css'></head><body>OK</body></html>");
     assert.deepEqual(ok, []);
   });
