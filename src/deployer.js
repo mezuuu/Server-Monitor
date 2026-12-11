@@ -1264,24 +1264,44 @@ async function executeDeploy(body) {
         }
       }
 
-      // Initialize Laravel .env & APP_KEY if missing
+      // Initialize Laravel .env, APP_KEY, and SQLite fallback when MySQL is not configured
       const envPath = path.join(appDir, ".env");
       const envExamplePath = path.join(appDir, ".env.example");
-      if (!fs.existsSync(envPath) && fs.existsSync(envExamplePath)) {
+      const createdFromExample = !fs.existsSync(envPath) && fs.existsSync(envExamplePath);
+      if (createdFromExample) {
         fs.copyFileSync(envExamplePath, envPath);
         logs.push("Created .env from .env.example");
       }
       if (fs.existsSync(path.join(appDir, "artisan"))) {
         if (fs.existsSync(envPath)) {
-          const envContent = fs.readFileSync(envPath, "utf8");
+          let envContent = fs.readFileSync(envPath, "utf8");
           if (/^APP_KEY=\s*$/m.test(envContent)) {
             const keyGen = runStep("php", ["artisan", "key:generate", "--force"], {
               cwd: appDir,
               timeout: 15000,
             });
-            if (keyGen.ok) logs.push("Generated Laravel APP_KEY");
+            if (keyGen.ok) {
+              logs.push("Generated Laravel APP_KEY");
+              envContent = fs.readFileSync(envPath, "utf8");
+            }
+          }
+          if (createdFromExample && /^DB_CONNECTION=mysql\b/m.test(envContent) && !cfg.envText.trim()) {
+            const dbDir = path.join(appDir, "database");
+            fs.mkdirSync(dbDir, { recursive: true });
+            const sqliteFile = path.join(dbDir, "database.sqlite");
+            if (!fs.existsSync(sqliteFile)) fs.writeFileSync(sqliteFile, "");
+            envContent = envContent
+              .replace(/^DB_CONNECTION=mysql\b/m, "DB_CONNECTION=sqlite")
+              .replace(/^DB_DATABASE=.*$/m, "# DB_DATABASE=sqlite");
+            fs.writeFileSync(envPath, envContent, "utf8");
+            logs.push("Configured SQLite database fallback for Laravel");
           }
         }
+        const mig = runStep("php", ["artisan", "migrate", "--force", "--seed"], {
+          cwd: appDir,
+          timeout: 60000,
+        });
+        if (mig.ok) logs.push("Ran php artisan migrate --force --seed");
         runStep("php", ["artisan", "storage:link"], { cwd: appDir, timeout: 15000 });
       }
 
