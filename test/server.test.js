@@ -1,0 +1,268 @@
+const { describe, it, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+const { createAppServer } = require("../server");
+const {
+  parseDfLine,
+  parseMemInfo,
+  parseProcNetDev,
+  isAllowedService,
+} = require("../src/monitor");
+const { validateDeployRequest } = require("../src/deployer");
+const { createGistSync } = require("../src/gistSync");
+const redirectHandler = require("../redirect-vercel/api/index");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+let activeServer = null;
+
+afterEach(() => {
+  if (activeServer) {
+    activeServer.close();
+    activeServer = null;
+  }
+  delete process.env.MONITOR_TOKEN;
+});
+
+async function startTestServer(deps = {}) {
+  activeServer = createAppServer(deps);
+  await new Promise((resolve) => activeServer.listen(0, "127.0.0.1", resolve));
+  const { port } = activeServer.address();
+  return `http://127.0.0.1:${port}`;
+}
+
+describe("monitor parsers", () => {
+  it("parses df -h line correctly", () => {
+    const parsed = parseDfLine("/dev/block/dm-0  103G   62G   41G  61% /data");
+    assert.deepEqual(parsed, {
+      size: "103G",
+      used: "62G",
+      avail: "41G",
+      use_pct: "61%",
+      use_pct_num: 61,
+    });
+    assert.equal(parseDfLine(""), null);
+  });
+
+  it("parses /proc/meminfo accurately", () => {
+    const sample = [
+      "MemTotal:        5867404 kB",
+      "MemFree:          110868 kB",
+      "MemAvailable:    2571728 kB",
+      "Buffers:          165144 kB",
+      "Cached:          2097232 kB",
+    ].join("\n");
+    const mem = parseMemInfo(sample);
+    assert.equal(mem.total_mb, 5730);
+    assert.equal(mem.free_mb, 2511);
+    assert.ok(mem.used_pct > 50 && mem.used_pct < 60);
+  });
+
+  it("parses /proc/net/dev ignoring lo and dummy0", () => {
+    const sample = [
+      "Inter-| Receive | Transmit",
+      "    lo: 1236444 1774 0 0 0 0 0 0 1236444 1774 0 0 0 0 0 0",
+      "dummy0: 0 0 0 0 0 0 0 0 840 12 0 0 0 0 0 0",
+      " wlan0: 144277041 132278 0 0 0 0 0 0 12311578 83666 0 0 0 0 0 0",
+    ].join("\n");
+    const net = parseProcNetDev(sample);
+    assert.equal(net.rxBytes, 144277041);
+    assert.equal(net.txBytes, 12311578);
+    assert.deepEqual(net.interfaces, ["wlan0"]);
+  });
+
+  it("enforces strict service whitelist", () => {
+    assert.equal(isAllowedService("wa-bot"), true);
+    assert.equal(isAllowedService("server-monitor"), true);
+    assert.equal(isAllowedService("wa-bot; rm -rf /"), false);
+    assert.equal(isAllowedService("../etc/passwd"), false);
+  });
+});
+
+describe("deploy request validation", () => {
+  it("blocks protected system apps and reserved ports", () => {
+    const r1 = validateDeployRequest({
+      name: "wa-bot",
+      mode: "backend",
+      port: 4000,
+      source: "github",
+      repoUrl: "https://github.com/user/repo.git",
+    });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.status, 403);
+
+    const r2 = validateDeployRequest({
+      name: "my-api",
+      mode: "backend",
+      port: 7860,
+      source: "github",
+      repoUrl: "https://github.com/user/repo.git",
+    });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.status, 400);
+  });
+
+  it("accepts valid backend GitHub deploy request", () => {
+    const r = validateDeployRequest({
+      name: "demo-api",
+      mode: "backend",
+      port: 4500,
+      source: "github",
+      repoUrl: "https://github.com/user/demo-api.git",
+      branch: "main",
+      subdir: "backend",
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.config.name, "demo-api");
+    assert.equal(r.config.port, 4500);
+  });
+});
+
+describe("HTTP endpoints", () => {
+  it("serves GET /health with expected JSON schema", async () => {
+    const base = await startTestServer();
+    const res = await fetch(`${base}/health`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.status, "ok");
+    assert.equal(data.device, "Ratel Cell");
+    assert.ok(typeof data.memory.total_mb === "number");
+  });
+
+  it("serves GET /api/overview with network and history", async () => {
+    const base = await startTestServer();
+    const res = await fetch(`${base}/api/overview`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.ok(data.network);
+    assert.ok(Array.isArray(data.history));
+  });
+
+  it("rejects non-whitelisted log requests with 400", async () => {
+    const base = await startTestServer();
+    const res = await fetch(`${base}/api/logs/unknown-service`);
+    assert.equal(res.status, 400);
+  });
+
+  it("protects POST /api/deploy and POST /api/services/:svc/restart with MONITOR_TOKEN", async () => {
+    const base = await startTestServer({
+      executeDeploy: (b) => ({ ok: true, app: { name: b.name } }),
+      restartService: (svc) => ({ ok: true, service: svc }),
+    });
+
+    const resUnset = await fetch(`${base}/api/deploy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "demo" }),
+    });
+    assert.equal(resUnset.status, 403);
+
+    process.env.MONITOR_TOKEN = "ratel-secret-xyz";
+
+    const resNoAuth = await fetch(`${base}/api/deploy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "demo" }),
+    });
+    assert.equal(resNoAuth.status, 401);
+
+    const resOk = await fetch(`${base}/api/deploy`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer ratel-secret-xyz",
+      },
+      body: JSON.stringify({ name: "demo" }),
+    });
+    assert.equal(resOk.status, 200);
+    const payload = await resOk.json();
+    assert.equal(payload.ok, true);
+  });
+
+  it("serves static React dashboard at / and blocks path traversal", async () => {
+    const base = await startTestServer();
+    const resHome = await fetch(`${base}/`);
+    assert.equal(resHome.status, 200);
+    const html = await resHome.text();
+    assert.match(html, /Ratel Cell Server Monitor/);
+
+    const resTraversal = await fetch(`${base}/../package.json`);
+    assert.ok(resTraversal.status === 403 || resTraversal.status === 404);
+  });
+});
+
+describe("gist sync and vercel redirect", () => {
+  it("syncs changed tunnel URLs to GitHub Gist and skips unchanged", async () => {
+    const tmpFile = path.join(os.tmpdir(), `tunnel-test-${Date.now()}.json`);
+    fs.writeFileSync(
+      tmpFile,
+      JSON.stringify({
+        updated_at: "2026-12-11T09:00:00Z",
+        tunnels: {
+          server_monitor: { public_url: "https://one.trycloudflare.com" },
+          wa_bot: { public_url: "https://two.trycloudflare.com" },
+        },
+      })
+    );
+
+    let calls = 0;
+    const sync = createGistSync({
+      tunnelFile: tmpFile,
+      gistId: "abc123",
+      token: "ghp_mock",
+      fetchFn: async () => {
+        calls += 1;
+        return { ok: true, status: 200 };
+      },
+    });
+
+    try {
+      const r1 = await sync.syncOnce();
+      assert.equal(r1.ok, true);
+      assert.equal(calls, 1);
+
+      const r2 = await sync.syncOnce();
+      assert.equal(r2.skipped, true);
+      assert.equal(r2.reason, "unchanged");
+      assert.equal(calls, 1);
+    } finally {
+      fs.rmSync(tmpFile, { force: true });
+    }
+  });
+
+  it("redirects to live HTTPS tunnel URL from Gist", async () => {
+    const origFetch = globalThis.fetch;
+    process.env.GIST_ID = "abc123";
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        files: {
+          "ratel-urls.json": {
+            content: JSON.stringify({
+              server_monitor: "https://live-monitor.trycloudflare.com",
+              wa_bot: "https://live-bot.trycloudflare.com",
+            }),
+          },
+        },
+      }),
+    });
+
+    try {
+      const headers = {};
+      const res = {
+        statusCode: 0,
+        setHeader(k, v) {
+          headers[k.toLowerCase()] = v;
+        },
+        end() {},
+      };
+      await redirectHandler({ url: "/" }, res);
+      assert.equal(res.statusCode, 302);
+      assert.equal(headers.location, "https://live-monitor.trycloudflare.com/");
+    } finally {
+      globalThis.fetch = origFetch;
+      delete process.env.GIST_ID;
+    }
+  });
+});

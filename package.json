@@ -1,0 +1,15 @@
+{
+  "name": "ratel-cell-server-monitor",
+  "version": "1.0.0",
+  "description": "Lightweight real-time monitoring dashboard and API for Ratel Cell Home Server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "npm --prefix frontend run build",
+    "test": "node --test test/server.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

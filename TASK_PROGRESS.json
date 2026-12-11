@@ -1,0 +1,50 @@
+{
+  "project": "Ratel Cell Server Monitor",
+  "workspace": "D:\\Coding\\server-monitor",
+  "target_server": {
+    "name": "Ratel Cell",
+    "ssh": "u0_a211@192.168.137.48:8022",
+    "remote_dir": "/data/data/com.termux/files/home/apps/server-monitor",
+    "port": 3000,
+    "pm2_name": "server-monitor"
+  },
+  "last_updated": "2026-12-11T08:17:00Z",
+  "tasks": [
+    {
+      "id": "MON-01",
+      "title": "Inisialisasi PRD, PLAN, TASK_PROGRESS, dan AGENT.md",
+      "status": "done",
+      "notes": "Dokumen perencanaan dan guardrail agent dibuat di D:\\Coding\\server-monitor"
+    },
+    {
+      "id": "MON-02",
+      "title": "Audit endpoint existing ~/apps/server-monitor/server.js di Ratel Cell",
+      "status": "done",
+      "notes": "Struktur /health, port 3000, /proc/meminfo, /proc/net/dev, dan TUNNEL_URLS.json diaudit via SSH"
+    },
+    {
+      "id": "MON-03",
+      "title": "Bangun API backend monitoring (metrics, pm2 list, tunnel URLs, log tail) & Deploy API",
+      "status": "done",
+      "notes": "Ring-buffer sampling 2.5s (/proc/meminfo + /proc/net/dev), endpoint /health, /api/overview, /api/logs/:service, restart, dan /api/deploy (GitHub & Upload Folder/Archive, Backend/Frontend) selesai di server.js, src/monitor.js, dan src/deployer.js"
+    },
+    {
+      "id": "MON-04",
+      "title": "Bangun UI Dashboard ala Netdata + Deploy Studio (React + Vite + TypeScript)",
+      "status": "done",
+      "notes": "Redesign dark telemetry ala Netdata (ring gauge, semi-circle speedometer gauge dengan jarum, wave sparklines real-time, top services horizontal bars) + tab Deploy Server + toggle Light/Dark"
+    },
+    {
+      "id": "MON-05",
+      "title": "Testing lokal & verifikasi end-to-end",
+      "status": "done",
+      "notes": "11/11 unit test lulus, tsc -b && vite build sukses, kontras WCAG AA 6/6 PASS"
+    },
+    {
+      "id": "MON-06",
+      "title": "Deploy ke ~/apps/server-monitor di Ratel Cell & verifikasi via Cloudflare Tunnel",
+      "status": "done",
+      "notes": "Ter-deploy + MONITOR_TOKEN diset di ~/apps/server-monitor/.env (chmod 600), pm2 online, semua endpoint publik 200 OK via https://messages-loop-blogging-exempt.trycloudflare.com"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+node_modules/
+frontend/node_modules/
+redirect-vercel/node_modules/
+.env
+.env.local
+.vercel
+*.log

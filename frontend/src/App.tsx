@@ -1,0 +1,830 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import type { DeployedApp, LogsResponse, OverviewResponse } from "./types";
+import { RingGauge, SemiGauge, TopBarsCard, WaveSparkCard } from "./components/Gauges";
+import { DeployPanel } from "./components/DeployPanel";
+
+const POLL_MS = 3000;
+const TOKEN_KEY = "ratel_monitor_token";
+const THEME_KEY = "ratel_monitor_theme";
+const DEFAULT_SERVICES = [
+  "wa-bot",
+  "server-monitor",
+  "tunnel-wa-bot",
+  "tunnel-server-monitor",
+];
+
+const BAR_PALETTE = [
+  "#991b1b",
+  "#3f6212",
+  "#9a3412",
+  "#0369a1",
+  "#6d28d9",
+  "#0f766e",
+];
+
+type TabKey = "metrics" | "deploy" | "logs" | "tasks";
+
+function formatUptime(sec: number): string {
+  const s = Math.max(0, Number(sec) || 0);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return d > 0 ? `${d}d ${h}h ${m}m` : `${h}h ${m}m`;
+}
+
+function formatNetRate(kbps: number): { value: string; unit: string; pct: number } {
+  const val = Math.max(0, Number(kbps) || 0);
+  if (val >= 1000) {
+    const mbps = val / 1000;
+    return {
+      value: mbps.toFixed(2),
+      unit: "Mbit/s",
+      pct: Math.min(100, (mbps / 50) * 100),
+    };
+  }
+  return {
+    value: val.toFixed(1),
+    unit: "Kbit/s",
+    pct: Math.min(100, (val / 1000) * 100),
+  };
+}
+
+function statusClass(status?: string): string {
+  if (status === "online" || status === "running" || status === "done") return "status-ok";
+  if (status === "errored" || status === "stopped") return "status-err";
+  return "status-warn";
+}
+
+function StatusBadge({ status }: { status?: string }) {
+  return (
+    <span className={`status-badge ${statusClass(status)}`}>
+      <span className="status-dot" aria-hidden="true" />
+      {status || "unknown"}
+    </span>
+  );
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      return saved === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+
+  const [activeTab, setActiveTab] = useState<TabKey>("metrics");
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [apps, setApps] = useState<DeployedApp[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastSynced, setLastSynced] = useState<string>("Connecting...");
+  const [paused, setPaused] = useState(false);
+
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const [tokenInput, setTokenInput] = useState("");
+  const [savedToken, setSavedToken] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(TOKEN_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+
+  const [restartingSvc, setRestartingSvc] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  const [logService, setLogService] = useState("wa-bot");
+  const [logLines, setLogLines] = useState("50");
+  const [logLoading, setLogLoading] = useState(false);
+  const [logError, setLogError] = useState<string | null>(null);
+  const [logContent, setLogContent] = useState('Click "Fetch Logs" to inspect PM2 output.');
+  const [logMeta, setLogMeta] = useState("Select a service to view recent lines.");
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const fetchOverview = useCallback(async () => {
+    try {
+      const res = await fetch("/api/overview", { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as OverviewResponse;
+      setOverview(data);
+      setErrorMsg(null);
+      setLastSynced(new Date().toLocaleTimeString());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unknown error";
+      setErrorMsg(`Unable to load metrics (${msg}).`);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const fetchApps = useCallback(async () => {
+    try {
+      const res = await fetch("/api/deploy/apps", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as { apps?: DeployedApp[] };
+      if (Array.isArray(data.apps)) setApps(data.apps);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchOverview();
+    void fetchApps();
+    const timer = window.setInterval(() => {
+      if (!paused) void fetchOverview();
+    }, POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [fetchOverview, fetchApps, paused]);
+
+  const handleTogglePause = () => {
+    const next = !paused;
+    setPaused(next);
+    if (!next) void fetchOverview();
+  };
+
+  const handleSaveToken = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = tokenInput.trim();
+    if (!trimmed) return;
+    try {
+      sessionStorage.setItem(TOKEN_KEY, trimmed);
+    } catch {
+      // ignore
+    }
+    setSavedToken(trimmed);
+    setTokenInput("");
+    setTokenOpen(false);
+  };
+
+  const handleClearToken = () => {
+    try {
+      sessionStorage.removeItem(TOKEN_KEY);
+    } catch {
+      // ignore
+    }
+    setSavedToken("");
+    setTokenInput("");
+  };
+
+  const handleRestart = async (service: string) => {
+    if (!savedToken) {
+      setTokenOpen(true);
+      return;
+    }
+    setRestartingSvc(service);
+    try {
+      const res = await fetch(`/api/services/${encodeURIComponent(service)}/restart`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${savedToken}` },
+      });
+      const payload = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
+      setErrorMsg(null);
+      window.setTimeout(() => {
+        void fetchOverview();
+      }, 1200);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Restart failed";
+      setErrorMsg(`Restart failed for ${service}: ${msg}`);
+    } finally {
+      setRestartingSvc(null);
+    }
+  };
+
+  const handleCopyUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(url);
+      window.setTimeout(() => setCopiedUrl(null), 1500);
+    } catch {
+      setErrorMsg("Unable to copy URL to clipboard.");
+    }
+  };
+
+  const fetchLogsFor = useCallback(async (svc: string, lines: string) => {
+    setLogLoading(true);
+    setLogError(null);
+    try {
+      const res = await fetch(
+        `/api/logs/${encodeURIComponent(svc)}?lines=${encodeURIComponent(lines)}`,
+        { cache: "no-store" }
+      );
+      const payload = (await res.json()) as LogsResponse;
+      if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
+      setLogMeta(`Showing ${svc} (last ${payload.lines} lines via ${payload.source})`);
+      setLogContent(payload.content || "(No log output available)");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load logs";
+      setLogError(`Failed to load logs: ${msg}`);
+    } finally {
+      setLogLoading(false);
+    }
+  }, []);
+
+  const handleInspectLogs = (svc: string) => {
+    setLogService(svc);
+    setActiveTab("logs");
+    void fetchLogsFor(svc, logLines);
+  };
+
+  const controlsEnabled = Boolean(overview?.controls?.restart_enabled);
+  const deployEnabled = Boolean(overview?.controls?.deploy_enabled);
+  const allowedServices = overview?.controls?.allowed_services || DEFAULT_SERVICES;
+
+  const pm2List = overview?.pm2 || [];
+  const onlineCount = pm2List.filter((p) => p.status === "online").length;
+  const stoppedCount = pm2List.filter((p) => p.status === "stopped").length;
+  const erroredCount = pm2List.filter((p) => p.status === "errored").length;
+
+  const mem = overview?.memory;
+  const memPct = Number(mem?.used_pct ?? 0);
+  const cpuCores = overview?.cpu?.cores || 8;
+  const load1 = overview?.cpu?.loadavg?.[0] ?? 0;
+  const cpuLoadPct = Number(overview?.cpu?.load_pct ?? (load1 / cpuCores) * 100);
+
+  const dataDisk = overview?.disks?.data || overview?.disk;
+  const sdDisk = overview?.disks?.sdcard;
+  const dataDiskPct = dataDisk?.use_pct_num ?? parseInt(dataDisk?.use_pct || "0", 10);
+  const sdDiskPct = sdDisk?.use_pct_num ?? parseInt(sdDisk?.use_pct || "0", 10);
+
+  const net = overview?.network;
+  const netIn = formatNetRate(net?.inbound_kbps ?? 0);
+  const netOut = formatNetRate(net?.outbound_kbps ?? 0);
+
+  const history = overview?.history || [];
+  const loadSeries = history.map((h) => h.load1);
+  const ramSeries = history.map((h) => h.ram_pct);
+  const netInSeries = history.map((h) => h.net_in_kbps);
+  const netOutSeries = history.map((h) => h.net_out_kbps);
+
+  const topCpuRows = [...pm2List]
+    .sort((a, b) => b.cpu - a.cpu)
+    .slice(0, 6)
+    .map((p, i) => ({
+      label: p.name,
+      value: Math.max(p.cpu, 0.1),
+      displayValue: `${p.cpu.toFixed(1)}%`,
+      color: BAR_PALETTE[i % BAR_PALETTE.length],
+    }));
+
+  const topMemRows = [...pm2List]
+    .sort((a, b) => b.mem_mb - a.mem_mb)
+    .slice(0, 6)
+    .map((p, i) => ({
+      label: p.name,
+      value: Math.max(p.mem_mb, 1),
+      displayValue: `${p.mem_mb} MB`,
+      color: BAR_PALETTE[(i + 2) % BAR_PALETTE.length],
+    }));
+
+  const tunnels = overview?.tunnels || [];
+  const tasks = overview?.tasks || [];
+
+  return (
+    <div className="app-shell">
+      <header className="nd-topbar">
+        <div className="container nd-topbar-inner">
+          <div className="nd-brand">
+            <h1>Ratel Cell</h1>
+            <span className="nd-node-meta">
+              {overview
+                ? `${overview.arch} | Node ${overview.node_version} | Up ${formatUptime(overview.uptime_sec)}`
+                : "Connecting..."}
+            </span>
+          </div>
+
+          <div className="nd-controls-center">
+            <button
+              type="button"
+              className={`btn-stream ${paused ? "stream-paused" : "stream-live"}`}
+              aria-pressed={!paused}
+              onClick={handleTogglePause}
+            >
+              {paused ? "Paused" : "Playing"}
+            </button>
+            <span className="nd-time-window mono" aria-live="polite">
+              {paused ? "Stream paused" : `Live 3s | ${lastSynced}`}
+            </span>
+          </div>
+
+          <div className="nd-controls-right">
+            <div className="nd-counters" aria-label="Service counts">
+              <span className="nd-counter">
+                Online <strong className="cnt-ok">{onlineCount}</strong>
+              </span>
+              <span className="nd-counter">
+                Stopped <strong className="cnt-warn">{stoppedCount}</strong>
+              </span>
+              <span className="nd-counter">
+                Errored <strong className="cnt-err">{erroredCount}</strong>
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className={`btn btn-sm ${savedToken ? "btn-live" : "btn-secondary"}`}
+              aria-expanded={tokenOpen}
+              aria-controls="token-drawer"
+              onClick={() => setTokenOpen((o) => !o)}
+            >
+              {savedToken ? "Token Active" : "Monitor Token"}
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              aria-label="Switch color theme"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            >
+              {theme === "dark" ? "Light" : "Dark"}
+            </button>
+          </div>
+        </div>
+
+        <nav className="nd-subnav" aria-label="Primary sections">
+          <div className="container nd-tabs" role="tablist">
+            {(
+              [
+                ["metrics", "Metrics"],
+                ["deploy", "Deploy Server"],
+                ["logs", "Logs"],
+                ["tasks", "Tasks"],
+              ] as [TabKey, string][]
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === key}
+                className={`nd-tab ${activeTab === key ? "nd-tab-active" : ""}`}
+                onClick={() => {
+                  setActiveTab(key);
+                  if (key === "deploy") void fetchApps();
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </nav>
+      </header>
+
+      <main className="container nd-main">
+        {tokenOpen && (
+          <form id="token-drawer" className="nd-card token-drawer" onSubmit={handleSaveToken}>
+            <div className="token-drawer-head">
+              <div>
+                <strong>Monitor Token Authentication</strong>
+                <p className="nd-sub">
+                  Required to deploy apps, delete user apps, or restart PM2 services. Stored in browser sessionStorage only.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setTokenOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="token-row">
+              <label htmlFor="monitor-token-input" className="sr-only">
+                Monitor Token
+              </label>
+              <input
+                id="monitor-token-input"
+                type="password"
+                className="input"
+                placeholder="Paste MONITOR_TOKEN from ~/apps/server-monitor/.env"
+                autoComplete="off"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+              />
+              <button type="submit" className="btn btn-live btn-sm">
+                Unlock
+              </button>
+              {savedToken && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={handleClearToken}>
+                  Clear Token
+                </button>
+              )}
+            </div>
+          </form>
+        )}
+
+        {errorMsg && (
+          <div className="alert-error" role="alert">
+            <div>
+              <strong>Error:</strong> {errorMsg}
+            </div>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void fetchOverview()}>
+              Retry
+            </button>
+          </div>
+        )}
+
+        {activeTab === "metrics" && (
+          <>
+            <section aria-labelledby="sys-heading" className="nd-section">
+              <div className="nd-section-bar">
+                <h2 id="sys-heading" className="nd-section-heading">
+                  System
+                </h2>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void fetchOverview()}
+                >
+                  Refresh Now
+                </button>
+              </div>
+
+              <div className="nd-row-gauges">
+                <RingGauge
+                  title="Disk Used (/data)"
+                  valueText={dataDisk ? String(dataDiskPct) : "--"}
+                  unit="%"
+                  subText={dataDisk ? `${dataDisk.used} / ${dataDisk.size} (${dataDisk.avail} free)` : "Unavailable"}
+                  pct={dataDiskPct}
+                  color="#38bdf8"
+                />
+
+                <RingGauge
+                  title="Disk Used (/sdcard)"
+                  valueText={sdDisk ? String(sdDiskPct) : "--"}
+                  unit="%"
+                  subText={sdDisk ? `${sdDisk.used} / ${sdDisk.size} (${sdDisk.avail} free)` : "Unavailable"}
+                  pct={sdDiskPct}
+                  color="#ef4444"
+                />
+
+                <SemiGauge
+                  title="CPU Load Capacity"
+                  value={cpuLoadPct}
+                  max={100}
+                  valueText={overview ? cpuLoadPct.toFixed(1) : "--"}
+                  unit="%"
+                  subText={
+                    overview
+                      ? `${cpuCores} cores | load ${overview.cpu.loadavg.join(" / ")}`
+                      : "Waiting..."
+                  }
+                  color="#3b82f6"
+                />
+
+                <SemiGauge
+                  title="Used RAM"
+                  value={memPct}
+                  max={100}
+                  valueText={mem ? memPct.toFixed(2) : "--"}
+                  unit="%"
+                  subText={
+                    mem
+                      ? `${mem.used_mb} / ${mem.total_mb} MB (${mem.free_mb} MB avail)`
+                      : "Waiting..."
+                  }
+                  color="#c8d61c"
+                />
+
+                <RingGauge
+                  title="Network Inbound"
+                  valueText={overview ? netIn.value : "--"}
+                  unit={netIn.unit}
+                  subText={net ? `Total RX: ${net.total_rx_mb} MB` : "Sampling..."}
+                  pct={netIn.pct}
+                  color="#3b82f6"
+                />
+
+                <RingGauge
+                  title="Network Outbound"
+                  valueText={overview ? netOut.value : "--"}
+                  unit={netOut.unit}
+                  subText={net ? `Total TX: ${net.total_tx_mb} MB` : "Sampling..."}
+                  pct={netOut.pct}
+                  color="#f97316"
+                />
+              </div>
+
+              <div className="nd-row-waves">
+                <WaveSparkCard
+                  title="System Load (1m avg)"
+                  valueText={overview ? load1.toFixed(2) : "--"}
+                  unit="load"
+                  points={loadSeries}
+                  color="#3b82f6"
+                />
+
+                <WaveSparkCard
+                  title="Memory Pressure"
+                  valueText={mem ? memPct.toFixed(2) : "--"}
+                  unit="%"
+                  points={ramSeries}
+                  color="#c8d61c"
+                />
+
+                <TopBarsCard
+                  title="Top Services by CPU"
+                  valueHeader="CPU %"
+                  rows={topCpuRows}
+                  emptyText={loading ? "Loading PM2..." : "No active PM2 services"}
+                />
+
+                <TopBarsCard
+                  title="Top Services by Used RAM"
+                  valueHeader="Mem MB"
+                  rows={topMemRows}
+                  emptyText={loading ? "Loading PM2..." : "No active PM2 services"}
+                />
+
+                <WaveSparkCard
+                  title="Inbound Traffic Wave"
+                  valueText={overview ? netIn.value : "--"}
+                  unit={netIn.unit}
+                  points={netInSeries}
+                  color="#38bdf8"
+                />
+
+                <WaveSparkCard
+                  title="Outbound Traffic Wave"
+                  valueText={overview ? netOut.value : "--"}
+                  unit={netOut.unit}
+                  points={netOutSeries}
+                  color="#f97316"
+                />
+              </div>
+            </section>
+
+            <div className="nd-bottom-split">
+              <section aria-labelledby="pm2-heading" className="nd-card">
+                <div className="panel-head-row">
+                  <div>
+                    <h2 id="pm2-heading" className="nd-section-heading">
+                      PM2 Services
+                    </h2>
+                    <p className="nd-sub">
+                      {loading ? "Checking PM2..." : `${onlineCount} of ${pm2List.length} services online`}
+                    </p>
+                  </div>
+                </div>
+
+                {loading ? (
+                  <div className="state-box">Loading PM2 processes...</div>
+                ) : pm2List.length === 0 ? (
+                  <div className="state-box">No PM2 processes reported.</div>
+                ) : (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Service</th>
+                          <th scope="col">Status</th>
+                          <th scope="col">CPU</th>
+                          <th scope="col">RAM</th>
+                          <th scope="col">Restarts</th>
+                          <th scope="col">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {pm2List.map((p) => {
+                          const isBusy = restartingSvc === p.name;
+                          return (
+                            <tr key={p.name}>
+                              <td className="mono">{p.name}</td>
+                              <td>
+                                <StatusBadge status={p.status} />
+                              </td>
+                              <td className="mono">{p.cpu}%</td>
+                              <td className="mono">{p.mem_mb} MB</td>
+                              <td className="mono">{p.restarts}</td>
+                              <td>
+                                <div className="row-btns">
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => handleInspectLogs(p.name)}
+                                  >
+                                    Logs
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    disabled={!controlsEnabled || !savedToken || isBusy}
+                                    title={
+                                      !controlsEnabled
+                                        ? "MONITOR_TOKEN unset on server"
+                                        : !savedToken
+                                          ? "Unlock Monitor Token first"
+                                          : `Restart ${p.name}`
+                                    }
+                                    onClick={() => void handleRestart(p.name)}
+                                  >
+                                    {isBusy ? "Restarting..." : "Restart"}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              <section aria-labelledby="tunnels-heading" className="nd-card">
+                <div className="panel-head-row">
+                  <div>
+                    <h2 id="tunnels-heading" className="nd-section-heading">
+                      Cloudflare Tunnels
+                    </h2>
+                    <p className="nd-sub">
+                      {overview?.tunnels_updated_at
+                        ? `Updated ${new Date(overview.tunnels_updated_at).toLocaleTimeString()}`
+                        : "From TUNNEL_URLS.json"}
+                    </p>
+                  </div>
+                </div>
+
+                {loading ? (
+                  <div className="state-box">Loading tunnels...</div>
+                ) : tunnels.length === 0 ? (
+                  <div className="state-box">No active tunnels in TUNNEL_URLS.json.</div>
+                ) : (
+                  <ul className="tunnel-list">
+                    {tunnels.map((t, i) => {
+                      const url = t.public_url || "";
+                      return (
+                        <li key={t.service || i} className="tunnel-item">
+                          <div className="tunnel-top">
+                            <strong className="mono">
+                              {t.service || "tunnel"} (:{t.port || "?"})
+                            </strong>
+                            <StatusBadge status={t.status || "unknown"} />
+                          </div>
+                          <div className="tunnel-url">{url || "Unavailable"}</div>
+                          <div className="row-btns">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={!url}
+                              onClick={() => void handleCopyUrl(url)}
+                            >
+                              {copiedUrl === url ? "Copied" : "Copy URL"}
+                            </button>
+                            {url && (
+                              <a
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="btn btn-secondary btn-sm"
+                              >
+                                Open
+                              </a>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            </div>
+          </>
+        )}
+
+        {activeTab === "deploy" && (
+          <DeployPanel
+            apps={apps}
+            token={savedToken}
+            deployEnabled={deployEnabled}
+            onOpenToken={() => setTokenOpen(true)}
+            onRefresh={() => {
+              void fetchOverview();
+              void fetchApps();
+            }}
+            onInspectLogs={handleInspectLogs}
+          />
+        )}
+
+        {activeTab === "logs" && (
+          <section aria-labelledby="logs-heading" className="nd-card">
+            <div className="panel-head-row">
+              <div>
+                <h2 id="logs-heading" className="nd-section-heading">
+                  Service Logs
+                </h2>
+                <p className="nd-sub">{logMeta}</p>
+              </div>
+              <div className="log-controls">
+                <div className="field-inline">
+                  <label htmlFor="log-service-select" className="field-label">
+                    Service
+                  </label>
+                  <select
+                    id="log-service-select"
+                    className="select"
+                    value={logService}
+                    onChange={(e) => setLogService(e.target.value)}
+                  >
+                    {allowedServices.map((svc) => (
+                      <option key={svc} value={svc}>
+                        {svc}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field-inline">
+                  <label htmlFor="log-lines-select" className="field-label">
+                    Lines
+                  </label>
+                  <select
+                    id="log-lines-select"
+                    className="select"
+                    value={logLines}
+                    onChange={(e) => setLogLines(e.target.value)}
+                  >
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                    <option value="200">200</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-live btn-sm"
+                  disabled={logLoading}
+                  onClick={() => void fetchLogsFor(logService, logLines)}
+                >
+                  {logLoading ? "Loading..." : "Fetch Logs"}
+                </button>
+              </div>
+            </div>
+
+            {logError && <div className="state-box">{logError}</div>}
+            <pre className="log-output" tabIndex={0}>
+              {logContent}
+            </pre>
+          </section>
+        )}
+
+        {activeTab === "tasks" && (
+          <section aria-labelledby="tasks-heading" className="nd-card">
+            <div className="panel-head-row">
+              <div>
+                <h2 id="tasks-heading" className="nd-section-heading">
+                  Coordination Tasks
+                </h2>
+                <p className="nd-sub">Read-only view from /sdcard/Server/TASK_PROGRESS.json</p>
+              </div>
+            </div>
+            {tasks.length === 0 ? (
+              <div className="state-box">No coordination tasks file found.</div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">ID</th>
+                      <th scope="col">Owner</th>
+                      <th scope="col">Task</th>
+                      <th scope="col">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tasks.map((t, i) => (
+                      <tr key={t.id || i}>
+                        <td className="mono">{t.id || "-"}</td>
+                        <td>{t.owner || "-"}</td>
+                        <td>{t.title || "-"}</td>
+                        <td>
+                          <StatusBadge status={t.status} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+      </main>
+
+      <footer className="container nd-footer">
+        <span>Ratel Cell Home Server Monitor</span>
+        <a href="/health" className="footer-link">
+          /health JSON
+        </a>
+      </footer>
+    </div>
+  );
+}

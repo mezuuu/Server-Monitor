@@ -1,0 +1,441 @@
+const os = require("os");
+const fs = require("fs");
+const path = require("path");
+const { execFileSync } = require("child_process");
+
+const CORE_SERVICES = new Set([
+  "wa-bot",
+  "server-monitor",
+  "tunnel-wa-bot",
+  "tunnel-server-monitor",
+]);
+
+const DEFAULT_PROGRESS_FILE = process.env.PROGRESS_FILE || "/sdcard/Server/TASK_PROGRESS.json";
+const DEFAULT_TUNNEL_FILE = process.env.TUNNEL_FILE || "/sdcard/Server/TUNNEL_URLS.json";
+const DATA_MOUNT = process.env.DATA_MOUNT || "/data/data/com.termux/files";
+const SDCARD_MOUNT = process.env.SDCARD_MOUNT || "/sdcard";
+const APPS_DIR = process.env.APPS_DIR || path.join(os.homedir(), "apps");
+const SERVICE_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
+
+const HISTORY_LIMIT = 45;
+const historyBuffer = [];
+let prevNetSample = null;
+let lastNetRates = {
+  inbound_kbps: 0,
+  outbound_kbps: 0,
+  inbound_mbps: 0,
+  outbound_mbps: 0,
+  total_rx_mb: 0,
+  total_tx_mb: 0,
+  interfaces: [],
+};
+let samplerInterval = null;
+
+function loadEnvFile(envPath) {
+  try {
+    const raw = fs.readFileSync(envPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      let val = trimmed.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (process.env[key] === undefined) {
+        process.env[key] = val;
+      }
+    }
+  } catch {
+    // .env is optional
+  }
+}
+
+function safeExecFile(bin, args, timeout = 3000) {
+  try {
+    return execFileSync(bin, args, { timeout, encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function readJsonFile(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function parseDfLine(line) {
+  const parts = String(line || "").trim().split(/\s+/);
+  if (parts.length >= 5) {
+    const pctNum = parseInt(parts[4].replace("%", ""), 10);
+    return {
+      size: parts[1],
+      used: parts[2],
+      avail: parts[3],
+      use_pct: parts[4],
+      use_pct_num: Number.isFinite(pctNum) ? pctNum : 0,
+    };
+  }
+  return null;
+}
+
+function getDisk(mountPath = DATA_MOUNT) {
+  if (process.platform === "win32") return null;
+  const out = safeExecFile("df", ["-h", mountPath]);
+  if (!out) return null;
+  const lines = out.split(/\r?\n/).filter(Boolean);
+  return lines.length >= 2 ? parseDfLine(lines[lines.length - 1]) : null;
+}
+
+function parseMemInfo(raw) {
+  const map = {};
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    const m = line.match(/^([A-Za-z0-9_()]+):\s+(\d+)\s+kB/);
+    if (m) map[m[1]] = Number(m[2]);
+  }
+  if (!map.MemTotal) return null;
+  const totalKb = map.MemTotal;
+  const availKb = map.MemAvailable ?? (map.MemFree || 0) + (map.Buffers || 0) + (map.Cached || 0);
+  const usedKb = Math.max(0, totalKb - availKb);
+  return {
+    total_mb: Math.round(totalKb / 1024),
+    used_mb: Math.round(usedKb / 1024),
+    free_mb: Math.round(availKb / 1024),
+    cached_mb: Math.round((map.Cached || 0) / 1024),
+    buffers_mb: Math.round((map.Buffers || 0) / 1024),
+    used_pct: Number(((usedKb / totalKb) * 100).toFixed(2)),
+  };
+}
+
+function getMemoryStats() {
+  if (process.platform !== "win32") {
+    try {
+      const raw = fs.readFileSync("/proc/meminfo", "utf8");
+      const parsed = parseMemInfo(raw);
+      if (parsed) return parsed;
+    } catch {
+      // fall through to os module
+    }
+  }
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+  const usedMem = totalMem - freeMem;
+  return {
+    total_mb: Math.round(totalMem / 1024 / 1024),
+    used_mb: Math.round(usedMem / 1024 / 1024),
+    free_mb: Math.round(freeMem / 1024 / 1024),
+    cached_mb: 0,
+    buffers_mb: 0,
+    used_pct: Number(((usedMem / totalMem) * 100).toFixed(2)),
+  };
+}
+
+function parseProcNetDev(raw) {
+  let rxBytes = 0;
+  let txBytes = 0;
+  const interfaces = [];
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const iface = line.slice(0, colon).trim();
+    if (!iface || iface === "lo" || iface.startsWith("dummy")) continue;
+    const cols = line.slice(colon + 1).trim().split(/\s+/);
+    if (cols.length < 10) continue;
+    const rx = Number(cols[0]) || 0;
+    const tx = Number(cols[8]) || 0;
+    if (rx > 0 || tx > 0) {
+      rxBytes += rx;
+      txBytes += tx;
+      interfaces.push(iface);
+    }
+  }
+  return { rxBytes, txBytes, interfaces };
+}
+
+function sampleNetwork() {
+  if (process.platform === "win32") return lastNetRates;
+  try {
+    const raw = fs.readFileSync("/proc/net/dev", "utf8");
+    const { rxBytes, txBytes, interfaces } = parseProcNetDev(raw);
+    const now = Date.now();
+    if (prevNetSample && now > prevNetSample.ts) {
+      const dtSec = (now - prevNetSample.ts) / 1000;
+      const dRx = Math.max(0, rxBytes - prevNetSample.rxBytes);
+      const dTx = Math.max(0, txBytes - prevNetSample.txBytes);
+      const inKbps = (dRx * 8) / 1000 / dtSec;
+      const outKbps = (dTx * 8) / 1000 / dtSec;
+      lastNetRates = {
+        inbound_kbps: Number(inKbps.toFixed(1)),
+        outbound_kbps: Number(outKbps.toFixed(1)),
+        inbound_mbps: Number((inKbps / 1000).toFixed(3)),
+        outbound_mbps: Number((outKbps / 1000).toFixed(3)),
+        total_rx_mb: Number((rxBytes / 1024 / 1024).toFixed(1)),
+        total_tx_mb: Number((txBytes / 1024 / 1024).toFixed(1)),
+        interfaces,
+      };
+    } else {
+      lastNetRates = {
+        ...lastNetRates,
+        total_rx_mb: Number((rxBytes / 1024 / 1024).toFixed(1)),
+        total_tx_mb: Number((txBytes / 1024 / 1024).toFixed(1)),
+        interfaces,
+      };
+    }
+    prevNetSample = { ts: now, rxBytes, txBytes };
+  } catch {
+    // /proc/net/dev unavailable
+  }
+  return lastNetRates;
+}
+
+function getPm2List() {
+  const raw = safeExecFile("pm2", ["jlist"], 4000);
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    const now = Date.now();
+    return arr.map((p) => {
+      const pmUptime = p.pm2_env?.pm_uptime;
+      return {
+        name: p.name,
+        status: p.pm2_env?.status || "unknown",
+        pid: p.pid || 0,
+        cpu: p.monit?.cpu ?? 0,
+        mem_mb: Math.round((p.monit?.memory ?? 0) / 1024 / 1024),
+        restarts: p.pm2_env?.restart_time ?? 0,
+        uptime_sec: pmUptime ? Math.max(0, Math.floor((now - pmUptime) / 1000)) : 0,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+function getCpuCores() {
+  return Number(safeExecFile("nproc", [])) || os.cpus().length || 1;
+}
+
+function recordSample() {
+  const cores = getCpuCores();
+  const loadavg = os.loadavg().map((n) => Number(n.toFixed(2)));
+  const mem = getMemoryStats();
+  const net = sampleNetwork();
+  const loadPct = Number(((loadavg[0] / cores) * 100).toFixed(1));
+
+  historyBuffer.push({
+    ts: Date.now(),
+    load1: loadavg[0],
+    load_pct: loadPct,
+    ram_pct: mem.used_pct,
+    ram_used_mb: mem.used_mb,
+    net_in_kbps: net.inbound_kbps,
+    net_out_kbps: net.outbound_kbps,
+  });
+  if (historyBuffer.length > HISTORY_LIMIT) {
+    historyBuffer.shift();
+  }
+}
+
+function startSampler(intervalMs = 2500) {
+  if (samplerInterval) return;
+  recordSample();
+  samplerInterval = setInterval(recordSample, intervalMs);
+  samplerInterval.unref();
+}
+
+function stopSampler() {
+  if (samplerInterval) {
+    clearInterval(samplerInterval);
+    samplerInterval = null;
+  }
+}
+
+function collectHealth(deps = {}) {
+  const getDiskFn = deps.getDisk || getDisk;
+  const getPm2Fn = deps.getPm2List || getPm2List;
+  const readJsonFn = deps.readJsonFile || readJsonFile;
+  const mem = getMemoryStats();
+
+  return {
+    status: "ok",
+    device: "Ratel Cell",
+    arch: os.arch(),
+    platform: os.platform(),
+    node_version: process.version,
+    timestamp: new Date().toISOString(),
+    uptime_sec: Math.floor(os.uptime()),
+    cpu: {
+      cores: getCpuCores(),
+      loadavg: os.loadavg().map((n) => Number(n.toFixed(2))),
+    },
+    memory: {
+      total_mb: mem.total_mb,
+      used_mb: mem.used_mb,
+      free_mb: mem.free_mb,
+      used_pct: Math.round(mem.used_pct),
+    },
+    disk: getDiskFn(DATA_MOUNT),
+    pm2: getPm2Fn(),
+    task_progress: readJsonFn(DEFAULT_PROGRESS_FILE),
+  };
+}
+
+function getAllowedServicesList(pm2List = []) {
+  const set = new Set(CORE_SERVICES);
+  for (const p of pm2List) {
+    if (p?.name && SERVICE_SLUG_RE.test(p.name)) set.add(p.name);
+  }
+  return Array.from(set);
+}
+
+function collectOverview(deps = {}) {
+  const health = collectHealth(deps);
+  const getDiskFn = deps.getDisk || getDisk;
+  const readJsonFn = deps.readJsonFile || readJsonFile;
+  const tunnelData = readJsonFn(DEFAULT_TUNNEL_FILE);
+  const memDetailed = getMemoryStats();
+  const net = sampleNetwork();
+  const loadPct = Number(((health.cpu.loadavg[0] / (health.cpu.cores || 1)) * 100).toFixed(1));
+
+  if (historyBuffer.length === 0) {
+    recordSample();
+  }
+
+  const tunnels = tunnelData?.tunnels
+    ? Object.values(tunnelData.tunnels)
+    : health.task_progress?.tunnels
+      ? Object.values(health.task_progress.tunnels)
+      : [];
+
+  return {
+    ...health,
+    hostname: os.hostname(),
+    cpu: {
+      ...health.cpu,
+      load_pct: loadPct,
+      pm2_cpu_sum: Number(
+        health.pm2.reduce((acc, p) => acc + (Number(p.cpu) || 0), 0).toFixed(1)
+      ),
+    },
+    memory: memDetailed,
+    network: net,
+    history: historyBuffer.slice(-HISTORY_LIMIT),
+    disks: {
+      data: health.disk,
+      sdcard: getDiskFn(SDCARD_MOUNT),
+    },
+    tunnels_updated_at: tunnelData?.updated_at || null,
+    tunnels,
+    tasks: health.task_progress?.tasks || [],
+    controls: {
+      restart_enabled: Boolean(process.env.MONITOR_TOKEN),
+      deploy_enabled: Boolean(process.env.MONITOR_TOKEN),
+      allowed_services: getAllowedServicesList(health.pm2),
+    },
+  };
+}
+
+function isAllowedService(service) {
+  if (typeof service !== "string" || !SERVICE_SLUG_RE.test(service)) return false;
+  if (CORE_SERVICES.has(service)) return true;
+  // Also allow user-deployed apps residing in ~/apps/<service>
+  try {
+    const candidate = path.resolve(APPS_DIR, service);
+    if (candidate.startsWith(path.resolve(APPS_DIR) + path.sep) && fs.existsSync(candidate)) {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function readTailLines(filePath, maxLines) {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const content = fs.readFileSync(filePath, "utf8");
+    const lines = content.split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === "") lines.pop();
+    return lines.slice(-maxLines);
+  } catch {
+    return [];
+  }
+}
+
+function getServiceLogs(service, lines = 50) {
+  if (!isAllowedService(service)) {
+    return { ok: false, status: 400, error: "Invalid service name" };
+  }
+  const clamped = Math.min(200, Math.max(10, Number(lines) || 50));
+  const pm2Out = safeExecFile(
+    "pm2",
+    ["logs", service, "--lines", String(clamped), "--nostream"],
+    4000
+  );
+  if (pm2Out) {
+    return {
+      ok: true,
+      service,
+      lines: clamped,
+      source: "pm2",
+      content: pm2Out,
+    };
+  }
+
+  const pm2LogDir = path.join(os.homedir(), ".pm2", "logs");
+  const outLines = readTailLines(path.join(pm2LogDir, `${service}-out.log`), clamped);
+  const errLines = readTailLines(path.join(pm2LogDir, `${service}-error.log`), clamped);
+  const combined = [
+    ...outLines.map((l) => `[OUT] ${l}`),
+    ...errLines.map((l) => `[ERR] ${l}`),
+  ].slice(-clamped);
+
+  return {
+    ok: true,
+    service,
+    lines: clamped,
+    source: "files",
+    content: combined.join("\n"),
+  };
+}
+
+function restartService(service) {
+  if (!isAllowedService(service)) {
+    return { ok: false, status: 400, error: "Invalid service name" };
+  }
+  try {
+    const out = execFileSync("pm2", ["restart", service], {
+      timeout: 8000,
+      encoding: "utf8",
+    }).trim();
+    return { ok: true, service, output: out };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error: err?.message || "Failed to restart service",
+    };
+  }
+}
+
+module.exports = {
+  CORE_SERVICES,
+  APPS_DIR,
+  loadEnvFile,
+  parseDfLine,
+  parseMemInfo,
+  parseProcNetDev,
+  startSampler,
+  stopSampler,
+  collectHealth,
+  collectOverview,
+  isAllowedService,
+  getServiceLogs,
+  restartService,
+};
