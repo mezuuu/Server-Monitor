@@ -11,7 +11,7 @@ interface DeployPanelProps {
   onInspectLogs: (serviceName: string) => void;
 }
 
-const SKIP_DIRS = new Set(["node_modules", ".git", ".next", "dist-ssr", ".cache", "auth_info"]);
+const SKIP_DIRS = new Set(["node_modules", ".git", ".next", "dist-ssr", ".cache", "auth_info", ".venv", "target"]);
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -33,11 +33,12 @@ export function DeployPanel({
   onInspectLogs,
 }: DeployPanelProps) {
   const [name, setName] = useState("");
-  const [mode, setMode] = useState<"backend" | "frontend">("backend");
-  const [port, setPort] = useState("4000");
   const [source, setSource] = useState<"github" | "upload">("github");
-
   const [repoUrl, setRepoUrl] = useState("");
+
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [stack, setStack] = useState("auto");
+  const [port, setPort] = useState("");
   const [branch, setBranch] = useState("");
   const [subdir, setSubdir] = useState("");
   const [gitToken, setGitToken] = useState("");
@@ -51,12 +52,6 @@ export function DeployPanel({
   const [deletingName, setDeletingName] = useState<string | null>(null);
   const [result, setResult] = useState<DeployResponse | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
-
-  const handleModeChange = (next: "backend" | "frontend") => {
-    setMode(next);
-    if (port === "4000" && next === "frontend") setPort("4173");
-    if (port === "4173" && next === "backend") setPort("4000");
-  };
 
   const handleArchiveChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
@@ -87,8 +82,8 @@ export function DeployPanel({
     try {
       const payload: Record<string, unknown> = {
         name: name.trim().toLowerCase(),
-        mode,
-        port: parseInt(port, 10),
+        stack,
+        port: port.trim() ? parseInt(port.trim(), 10) : "auto",
         source,
         subdir: subdir.trim(),
         entry: entry.trim(),
@@ -107,7 +102,6 @@ export function DeployPanel({
         const serialized = [];
         for (const f of folderFiles) {
           const rawPath = f.webkitRelativePath || f.name;
-          // Strip leading top-level directory selected by the browser picker
           const parts = rawPath.split("/");
           const relPath = parts.length > 1 ? parts.slice(1).join("/") : rawPath;
           const buf = await f.arrayBuffer();
@@ -194,10 +188,10 @@ export function DeployPanel({
         <div className="panel-head-row">
           <div>
             <h2 id="deploy-form-title" className="nd-section-heading">
-              Deploy to Ratel Cell
+              Quick Deploy to Ratel Cell
             </h2>
             <p className="nd-sub">
-              Deploys directly to ~/apps/&lt;name&gt; and manages the process with PM2. Protected core apps (wa-bot, server-monitor, tunnel-manager) cannot be overwritten.
+              Auto-detects Node.js, Static/Vite, Python, Go, Rust, or PHP, assigns a free port, and installs missing runtimes on demand.
             </p>
           </div>
         </div>
@@ -208,7 +202,7 @@ export function DeployPanel({
               <strong>Monitor Token required:</strong>{" "}
               {!deployEnabled
                 ? "MONITOR_TOKEN is not set on Ratel Cell."
-                : "Enter your Monitor Token to unlock deploy actions."}
+                : "Enter your Root Token or a 1x Deploy Token to deploy."}
             </div>
             {deployEnabled && (
               <button type="button" className="btn btn-primary btn-sm" onClick={onOpenToken}>
@@ -222,13 +216,13 @@ export function DeployPanel({
           <div className="form-row-2">
             <div className="field-group">
               <label htmlFor="deploy-name" className="field-label">
-                App Name (PM2 &amp; folder slug)
+                Project Name
               </label>
               <input
                 id="deploy-name"
                 type="text"
                 className="input"
-                placeholder="my-backend-api"
+                placeholder="doksli"
                 required
                 pattern="[a-z0-9][a-z0-9-]{1,31}"
                 value={name}
@@ -237,47 +231,7 @@ export function DeployPanel({
             </div>
 
             <div className="field-group">
-              <label htmlFor="deploy-port" className="field-label">
-                Local Port (reserved: 3000, 7860, 8022)
-              </label>
-              <input
-                id="deploy-port"
-                type="number"
-                className="input"
-                min={1025}
-                max={65535}
-                required
-                value={port}
-                onChange={(e) => setPort(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="form-row-2">
-            <div className="field-group">
-              <span className="field-label">Workload Type</span>
-              <div className="seg-group" role="group" aria-label="Workload type">
-                <button
-                  type="button"
-                  className={`seg-btn ${mode === "backend" ? "seg-active" : ""}`}
-                  aria-pressed={mode === "backend"}
-                  onClick={() => handleModeChange("backend")}
-                >
-                  Backend Node.js (Recommended)
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${mode === "frontend" ? "seg-active" : ""}`}
-                  aria-pressed={mode === "frontend"}
-                  onClick={() => handleModeChange("frontend")}
-                >
-                  Frontend Static / Vite
-                </button>
-              </div>
-            </div>
-
-            <div className="field-group">
-              <span className="field-label">Deploy Source</span>
+              <span className="field-label">Source</span>
               <div className="seg-group" role="group" aria-label="Deploy source">
                 <button
                   type="button"
@@ -293,78 +247,33 @@ export function DeployPanel({
                   aria-pressed={source === "upload"}
                   onClick={() => setSource("upload")}
                 >
-                  Upload Folder / Archive
+                  Upload Folder / .zip
                 </button>
               </div>
             </div>
           </div>
 
           {source === "github" ? (
-            <>
-              <div className="field-group">
-                <label htmlFor="deploy-repo" className="field-label">
-                  GitHub Repository URL
-                </label>
-                <input
-                  id="deploy-repo"
-                  type="url"
-                  className="input"
-                  placeholder="https://github.com/username/project.git"
-                  required
-                  value={repoUrl}
-                  onChange={(e) => setRepoUrl(e.target.value)}
-                />
-              </div>
-
-              <div className="form-row-3">
-                <div className="field-group">
-                  <label htmlFor="deploy-branch" className="field-label">
-                    Branch (optional)
-                  </label>
-                  <input
-                    id="deploy-branch"
-                    type="text"
-                    className="input"
-                    placeholder="main"
-                    value={branch}
-                    onChange={(e) => setBranch(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="deploy-subdir" className="field-label">
-                    Subdirectory (optional)
-                  </label>
-                  <input
-                    id="deploy-subdir"
-                    type="text"
-                    className="input"
-                    placeholder="backend"
-                    value={subdir}
-                    onChange={(e) => setSubdir(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="deploy-pat" className="field-label">
-                    GitHub PAT (private repo only)
-                  </label>
-                  <input
-                    id="deploy-pat"
-                    type="password"
-                    className="input"
-                    placeholder="ghp_... (never stored)"
-                    autoComplete="off"
-                    value={gitToken}
-                    onChange={(e) => setGitToken(e.target.value)}
-                  />
-                </div>
-              </div>
-            </>
+            <div className="field-group">
+              <label htmlFor="deploy-repo" className="field-label">
+                GitHub Repository URL
+              </label>
+              <input
+                id="deploy-repo"
+                type="url"
+                className="input"
+                placeholder="https://github.com/username/project.git"
+                required
+                value={repoUrl}
+                onChange={(e) => setRepoUrl(e.target.value)}
+              />
+            </div>
           ) : (
             <div className="upload-box">
               <div className="form-row-2">
                 <div className="field-group">
                   <label htmlFor="deploy-folder-input" className="field-label">
-                    Option A: Pick Local Directory (auto-skips node_modules &amp; .git)
+                    Pick Local Folder (auto-skips node_modules, .venv, .git)
                   </label>
                   <input
                     id="deploy-folder-input"
@@ -381,7 +290,7 @@ export function DeployPanel({
 
                 <div className="field-group">
                   <label htmlFor="deploy-archive-input" className="field-label">
-                    Option B: Upload .zip or .tar.gz Archive (max 25 MB)
+                    Or Upload .zip / .tar.gz Archive (max 25 MB)
                   </label>
                   <input
                     id="deploy-archive-input"
@@ -397,54 +306,137 @@ export function DeployPanel({
                   )}
                 </div>
               </div>
+            </div>
+          )}
+
+          <div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((s) => !s)}
+            >
+              {showAdvanced ? "Hide Advanced Options" : "Advanced Options (Stack, Port, Subdir, .env)"}
+            </button>
+          </div>
+
+          {showAdvanced && (
+            <div className="upload-box">
+              <div className="form-row-3">
+                <div className="field-group">
+                  <label htmlFor="deploy-stack" className="field-label">
+                    Runtime Stack
+                  </label>
+                  <select
+                    id="deploy-stack"
+                    className="select"
+                    value={stack}
+                    onChange={(e) => setStack(e.target.value)}
+                  >
+                    <option value="auto">Auto-detect (Recommended)</option>
+                    <option value="node-backend">Node.js Backend</option>
+                    <option value="node-frontend">Static / Vite Frontend</option>
+                    <option value="python">Python (Flask / FastAPI)</option>
+                    <option value="go">Go</option>
+                    <option value="rust">Rust</option>
+                    <option value="php">PHP</option>
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label htmlFor="deploy-port" className="field-label">
+                    Port (blank = Auto 4100+)
+                  </label>
+                  <input
+                    id="deploy-port"
+                    type="number"
+                    className="input"
+                    min={1025}
+                    max={65535}
+                    placeholder="Auto"
+                    value={port}
+                    onChange={(e) => setPort(e.target.value)}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label htmlFor="deploy-subdir" className="field-label">
+                    Subdirectory (optional)
+                  </label>
+                  <input
+                    id="deploy-subdir"
+                    type="text"
+                    className="input"
+                    placeholder="backend"
+                    value={subdir}
+                    onChange={(e) => setSubdir(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="form-row-3">
+                {source === "github" && (
+                  <>
+                    <div className="field-group">
+                      <label htmlFor="deploy-branch" className="field-label">
+                        Branch (optional)
+                      </label>
+                      <input
+                        id="deploy-branch"
+                        type="text"
+                        className="input"
+                        placeholder="main"
+                        value={branch}
+                        onChange={(e) => setBranch(e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label htmlFor="deploy-pat" className="field-label">
+                        GitHub PAT (private repo)
+                      </label>
+                      <input
+                        id="deploy-pat"
+                        type="password"
+                        className="input"
+                        placeholder="ghp_..."
+                        autoComplete="off"
+                        value={gitToken}
+                        onChange={(e) => setGitToken(e.target.value)}
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div className="field-group">
+                  <label htmlFor="deploy-entry" className="field-label">
+                    Entry File (optional)
+                  </label>
+                  <input
+                    id="deploy-entry"
+                    type="text"
+                    className="input"
+                    placeholder="server.js / main.py"
+                    value={entry}
+                    onChange={(e) => setEntry(e.target.value)}
+                  />
+                </div>
+              </div>
 
               <div className="field-group">
-                <label htmlFor="deploy-upload-subdir" className="field-label">
-                  Subdirectory inside archive/folder (optional)
+                <label htmlFor="deploy-env" className="field-label">
+                  .env Overrides (optional, KEY=VALUE per line)
                 </label>
-                <input
-                  id="deploy-upload-subdir"
-                  type="text"
-                  className="input"
-                  placeholder="backend"
-                  value={subdir}
-                  onChange={(e) => setSubdir(e.target.value)}
+                <textarea
+                  id="deploy-env"
+                  className="textarea"
+                  rows={3}
+                  placeholder={"NODE_ENV=production\nAPI_KEY=..."}
+                  value={envText}
+                  onChange={(e) => setEnvText(e.target.value)}
                 />
               </div>
             </div>
           )}
-
-          <div className="form-row-2">
-            {mode === "backend" && (
-              <div className="field-group">
-                <label htmlFor="deploy-entry" className="field-label">
-                  Entry File (optional, auto-detects package.json / server.js)
-                </label>
-                <input
-                  id="deploy-entry"
-                  type="text"
-                  className="input"
-                  placeholder="src/index.js"
-                  value={entry}
-                  onChange={(e) => setEntry(e.target.value)}
-                />
-              </div>
-            )}
-
-            <div className="field-group">
-              <label htmlFor="deploy-env" className="field-label">
-                .env Overrides (optional, KEY=VALUE per line)
-              </label>
-              <textarea
-                id="deploy-env"
-                className="textarea"
-                rows={3}
-                placeholder={"NODE_ENV=production\nAPI_KEY=..."}
-                value={envText}
-                onChange={(e) => setEnvText(e.target.value)}
-              />
-            </div>
-          </div>
 
           <div className="deploy-actions">
             <button
@@ -452,7 +444,7 @@ export function DeployPanel({
               className="btn btn-live"
               disabled={busy || !deployEnabled || !token}
             >
-              {busy ? "Deploying to Ratel Cell..." : `Deploy ${mode === "backend" ? "Backend" : "Frontend"}`}
+              {busy ? "Deploying & Detecting Stack..." : "Deploy Project"}
             </button>
           </div>
         </form>

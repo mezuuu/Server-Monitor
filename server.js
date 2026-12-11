@@ -142,7 +142,7 @@ function createAppServer(deps = {}) {
       }
       try {
         const body = await readJsonBody(req);
-        const result = deployFn(body);
+        const result = await deployFn(body);
         if (!result.ok) {
           return sendJson(res, result.status || 400, result);
         }

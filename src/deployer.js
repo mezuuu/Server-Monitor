@@ -1,5 +1,6 @@
 const fs = require("fs");
 const os = require("os");
+const net = require("net");
 const path = require("path");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
@@ -8,8 +9,24 @@ const PROTECTED_APPS = new Set(["wa-bot", "server-monitor", "tunnel-manager"]);
 const RESERVED_PORTS = new Set([3000, 7860, 8022]);
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const BRANCH_RE = /^[a-zA-Z0-9._/-]{1,64}$/;
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
+const ALLOWED_STACKS = new Set([
+  "auto",
+  "node-backend",
+  "node-frontend",
+  "python",
+  "go",
+  "rust",
+  "php",
+]);
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_UPLOAD_FILES = 600;
+
+const RUNTIME_PKG_MAP = {
+  python: { bin: "python3", pkgs: ["python"] },
+  go: { bin: "go", pkgs: ["golang"] },
+  rust: { bin: "cargo", pkgs: ["rust"] },
+  php: { bin: "php", pkgs: ["php"] },
+};
 
 const STATIC_SERVER_TEMPLATE = `const http = require("http");
 const fs = require("fs");
@@ -33,7 +50,7 @@ const MIME = {
 
 http.createServer((req, res) => {
   const reqPath = (req.url || "/").split("?")[0];
-  let rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\\/+/, "");
+  const rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\\/+/, "");
   let target = path.resolve(ROOT, rel);
   if (!target.startsWith(ROOT + path.sep) && target !== ROOT) {
     res.writeHead(403);
@@ -60,6 +77,68 @@ function getAppsDir() {
   return process.env.APPS_DIR || path.join(os.homedir(), "apps");
 }
 
+function getUsedPortsFromApps(appsDir) {
+  const used = new Set(RESERVED_PORTS);
+  if (!fs.existsSync(appsDir)) return used;
+  for (const entry of fs.readdirSync(appsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const meta = JSON.parse(
+        fs.readFileSync(path.join(appsDir, entry.name, ".ratel-deploy.json"), "utf8")
+      );
+      if (Number.isFinite(meta?.port)) used.add(meta.port);
+    } catch {
+      // ignore
+    }
+  }
+  return used;
+}
+
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.once("error", () => resolve(false));
+    tester.once("listening", () => {
+      tester.close(() => resolve(true));
+    });
+    tester.listen(port, "0.0.0.0");
+  });
+}
+
+async function allocatePort(appName, requestedPort, appsDir = getAppsDir()) {
+  if (requestedPort !== null && requestedPort !== undefined && requestedPort !== "" && requestedPort !== "auto") {
+    const p = parseInt(String(requestedPort), 10);
+    if (!Number.isFinite(p) || p < 1025 || p > 65535) {
+      return { ok: false, status: 400, error: "Port must be between 1025 and 65535" };
+    }
+    if (RESERVED_PORTS.has(p)) {
+      return { ok: false, status: 400, error: `Port ${p} is reserved by Ratel Cell core services` };
+    }
+    return { ok: true, port: p };
+  }
+
+  // Reuse existing port if redeploying the same app
+  const existingMetaPath = path.join(appsDir, appName, ".ratel-deploy.json");
+  try {
+    const existing = JSON.parse(fs.readFileSync(existingMetaPath, "utf8"));
+    if (Number.isFinite(existing?.port) && !RESERVED_PORTS.has(existing.port)) {
+      return { ok: true, port: existing.port };
+    }
+  } catch {
+    // new app
+  }
+
+  const used = getUsedPortsFromApps(appsDir);
+  for (let port = 4100; port <= 4999; port++) {
+    if (used.has(port)) continue;
+    // eslint-disable-next-line no-await-in-loop
+    if (await isPortFree(port)) {
+      return { ok: true, port };
+    }
+  }
+  return { ok: false, status: 500, error: "No free port available in range 4100-4999" };
+}
+
 function validateDeployRequest(body) {
   if (!body || typeof body !== "object") {
     return { ok: false, status: 400, error: "Invalid JSON payload" };
@@ -69,7 +148,7 @@ function validateDeployRequest(body) {
     return {
       ok: false,
       status: 400,
-      error: "App name must be 2-32 lowercase letters, digits, or hyphens (e.g. my-api)",
+      error: "Project name must be 2-32 lowercase letters, digits, or hyphens (e.g. doksli)",
     };
   }
   if (PROTECTED_APPS.has(name)) {
@@ -80,13 +159,26 @@ function validateDeployRequest(body) {
     };
   }
 
-  const mode = body.mode === "frontend" ? "frontend" : "backend";
-  const port = parseInt(String(body.port || (mode === "frontend" ? "4173" : "4000")), 10);
-  if (!Number.isFinite(port) || port < 1025 || port > 65535) {
-    return { ok: false, status: 400, error: "Port must be between 1025 and 65535" };
+  // Support legacy mode ("backend"/"frontend") or universal stack ("auto", "python", "go", "rust", "php", ...)
+  let stack = String(body.stack || "").trim().toLowerCase();
+  if (!stack) {
+    if (body.mode === "frontend") stack = "node-frontend";
+    else if (body.mode === "backend") stack = "auto";
+    else stack = "auto";
   }
-  if (RESERVED_PORTS.has(port)) {
-    return { ok: false, status: 400, error: `Port ${port} is reserved by Ratel Cell core services` };
+  if (!ALLOWED_STACKS.has(stack)) {
+    return { ok: false, status: 400, error: `Unsupported stack '${stack}'` };
+  }
+
+  const rawPort = body.port;
+  if (rawPort !== undefined && rawPort !== null && rawPort !== "" && rawPort !== "auto") {
+    const port = parseInt(String(rawPort), 10);
+    if (!Number.isFinite(port) || port < 1025 || port > 65535) {
+      return { ok: false, status: 400, error: "Port must be between 1025 and 65535" };
+    }
+    if (RESERVED_PORTS.has(port)) {
+      return { ok: false, status: 400, error: `Port ${port} is reserved by Ratel Cell core services` };
+    }
   }
 
   const source = body.source === "upload" ? "upload" : "github";
@@ -107,8 +199,8 @@ function validateDeployRequest(body) {
       ok: true,
       config: {
         name,
-        mode,
-        port,
+        stack,
+        port: rawPort ?? "auto",
         source,
         repoUrl,
         branch,
@@ -120,7 +212,6 @@ function validateDeployRequest(body) {
     };
   }
 
-  // source === "upload"
   const archiveName = String(body.archiveName || "").trim();
   const archiveBase64 = String(body.archiveBase64 || "").trim();
   const files = Array.isArray(body.files) ? body.files : null;
@@ -140,8 +231,8 @@ function validateDeployRequest(body) {
     ok: true,
     config: {
       name,
-      mode,
-      port,
+      stack,
+      port: rawPort ?? "auto",
       source,
       archiveName,
       archiveBase64,
@@ -175,7 +266,90 @@ function runStep(bin, args, opts = {}) {
   }
 }
 
-function copyDirRecursive(src, dest, skipNames = new Set([".git", "node_modules"])) {
+function hasBinary(bin) {
+  try {
+    execFileSync("sh", ["-c", `command -v ${bin}`], { timeout: 3000, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureRuntime(stack, logs) {
+  const spec = RUNTIME_PKG_MAP[stack];
+  if (!spec) return { ok: true };
+  if (hasBinary(spec.bin)) {
+    logs.push(`[runtime] ${spec.bin} already available on Ratel Cell`);
+    return { ok: true };
+  }
+
+  if (process.platform === "win32") {
+    return { ok: false, error: `Runtime '${spec.bin}' is not installed locally` };
+  }
+
+  logs.push(`[runtime] Installing ${spec.pkgs.join(", ")} on demand via Termux apt...`);
+  const upd = runStep("apt-get", ["update", "-y"], {
+    env: { DEBIAN_FRONTEND: "noninteractive" },
+    timeout: 180000,
+  });
+  if (!upd.ok) {
+    return { ok: false, error: `apt-get update failed: ${upd.output}` };
+  }
+  const inst = runStep(
+    "apt-get",
+    ["install", "-y", "-o", "Dpkg::Options::=--force-confold", ...spec.pkgs],
+    {
+      env: { DEBIAN_FRONTEND: "noninteractive" },
+      timeout: 600000,
+    }
+  );
+  if (!inst.ok) {
+    return { ok: false, error: `Failed to install ${spec.pkgs.join(", ")}: ${inst.output}` };
+  }
+  logs.push(`[runtime] Installed ${spec.pkgs.join(", ")} successfully`);
+  return { ok: true };
+}
+
+function detectStack(appDir, requestedStack = "auto") {
+  if (requestedStack && requestedStack !== "auto") return requestedStack;
+
+  const has = (rel) => fs.existsSync(path.join(appDir, rel));
+
+  if (has("go.mod") || has("main.go")) return "go";
+  if (has("Cargo.toml")) return "rust";
+  if (has("composer.json") || has("index.php") || has("public/index.php")) return "php";
+  if (has("requirements.txt") || has("pyproject.toml") || has("app.py") || has("main.py") || has("server.py")) {
+    return "python";
+  }
+
+  if (has("package.json")) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8"));
+      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+      const hasBackendDeps = Boolean(deps.express || deps.fastify || deps.koa || deps.hono || deps["@nestjs/core"]);
+      const hasFrontendSignal = Boolean(
+        deps.vite || deps["@vitejs/plugin-react"] || deps.astro || deps.svelte || has("vite.config.ts") || has("vite.config.js")
+      );
+      if (hasFrontendSignal && !hasBackendDeps && !has("server.js")) {
+        return "node-frontend";
+      }
+      if (!pkg.scripts?.start && pkg.scripts?.build && !has("server.js") && !has("index.js")) {
+        return "node-frontend";
+      }
+      return "node-backend";
+    } catch {
+      return "node-backend";
+    }
+  }
+
+  if (has("dist/index.html") || has("build/index.html") || has("public/index.html") || has("index.html")) {
+    return "node-frontend";
+  }
+
+  return "node-backend";
+}
+
+function copyDirRecursive(src, dest, skipNames = new Set([".git", "node_modules", ".venv"])) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (skipNames.has(entry.name)) continue;
@@ -230,7 +404,6 @@ function extractArchive(stagingDir, archiveName, archiveBase64) {
     }
     if (!res.ok) return { ok: false, error: `Extract failed: ${res.output}` };
 
-    // Unwrap single top-level folder if archive contains one wrapper directory
     const entries = fs.readdirSync(stagingDir, { withFileTypes: true }).filter((e) => e.name !== "__MACOSX");
     if (entries.length === 1 && entries[0].isDirectory()) {
       return { ok: true, extractedRoot: path.join(stagingDir, entries[0].name) };
@@ -270,11 +443,38 @@ function detectBackendEntry(appDir, requestedEntry) {
   return null;
 }
 
+function detectPythonEntry(appDir, requestedEntry) {
+  if (requestedEntry) return requestedEntry.replace(/\\/g, "/").replace(/^\/+/, "");
+  for (const f of ["main.py", "app.py", "server.py", "src/main.py", "src/app.py"]) {
+    if (fs.existsSync(path.join(appDir, f))) return f;
+  }
+  return null;
+}
+
 function detectStaticRoot(appDir) {
   for (const candidate of ["dist", "build", "public", "out", "."]) {
     const dirPath = path.join(appDir, candidate);
     if (fs.existsSync(path.join(dirPath, "index.html"))) {
       return candidate;
+    }
+  }
+  return null;
+}
+
+function detectRustBinaryName(appDir) {
+  try {
+    const cargo = fs.readFileSync(path.join(appDir, "Cargo.toml"), "utf8");
+    const m = cargo.match(/^\s*name\s*=\s*"([^"]+)"/m);
+    if (m && fs.existsSync(path.join(appDir, "target", "release", m[1]))) {
+      return m[1];
+    }
+  } catch {
+    // ignore
+  }
+  const relDir = path.join(appDir, "target", "release");
+  if (fs.existsSync(relDir)) {
+    for (const ent of fs.readdirSync(relDir, { withFileTypes: true })) {
+      if (ent.isFile() && !ent.name.includes(".")) return ent.name;
     }
   }
   return null;
@@ -295,13 +495,13 @@ function listDeployedApps(pm2List = []) {
     try {
       meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     } catch {
-      // no deploy meta (core/manual app)
+      // core or manual app
     }
     const pm2Proc = pm2Map.get(name);
     result.push({
       name,
       protected: PROTECTED_APPS.has(name),
-      mode: meta?.mode || (name === "tunnel-manager" ? "system" : "backend"),
+      mode: meta?.stack || meta?.mode || (name === "tunnel-manager" ? "system" : "node-backend"),
       port: meta?.port || (name === "wa-bot" ? 7860 : name === "server-monitor" ? 3000 : null),
       source: meta?.source || "manual",
       deployed_at: meta?.deployed_at || null,
@@ -312,7 +512,7 @@ function listDeployedApps(pm2List = []) {
   return result.sort((a, b) => Number(b.protected) - Number(a.protected) || a.name.localeCompare(b.name));
 }
 
-function executeDeploy(body) {
+async function executeDeploy(body) {
   const check = validateDeployRequest(body);
   if (!check.ok) return check;
 
@@ -323,13 +523,17 @@ function executeDeploy(body) {
     return { ok: false, status: 400, error: "Invalid target directory" };
   }
 
+  const portAlloc = await allocatePort(cfg.name, cfg.port, appsDir);
+  if (!portAlloc.ok) return portAlloc;
+  const assignedPort = portAlloc.port;
+
   const logs = [];
   const stagingBase = fs.mkdtempSync(path.join(os.tmpdir(), `ratel-deploy-${cfg.name}-`));
   const backupBase = fs.mkdtempSync(path.join(os.tmpdir(), `ratel-backup-${cfg.name}-`));
 
   try {
     let sourceRoot = stagingBase;
-    logs.push(`[1/4] Preparing source (${cfg.source}) for ${cfg.name} (${cfg.mode}, port ${cfg.port})`);
+    logs.push(`[1/5] Preparing source (${cfg.source}) for '${cfg.name}' (auto port :${assignedPort})`);
 
     if (cfg.source === "github") {
       let cloneUrl = cfg.repoUrl;
@@ -372,7 +576,7 @@ function executeDeploy(body) {
       logs.push(`Using subdirectory: ${cfg.subdir}`);
     }
 
-    // Preserve .env and auth_info if redeploying existing user app
+    // Preserve .env and auth_info across redeploys
     fs.mkdirSync(appsDir, { recursive: true });
     const preserved = [];
     if (fs.existsSync(appDir)) {
@@ -408,18 +612,30 @@ function executeDeploy(body) {
       logs.push("Updated .env file");
     }
 
-    logs.push("[2/4] Installing dependencies / building...");
-    const pkgPath = path.join(appDir, "package.json");
-    let pkg = null;
-    if (fs.existsSync(pkgPath)) {
-      try {
-        pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-      } catch {
-        // invalid package.json
-      }
+    const detectedStack = detectStack(appDir, cfg.stack);
+    logs.push(`[2/5] Detected stack: ${detectedStack}`);
+
+    const rtCheck = ensureRuntime(detectedStack, logs);
+    if (!rtCheck.ok) {
+      return { ok: false, status: 500, error: rtCheck.error, logs };
     }
 
-    if (cfg.mode === "backend") {
+    logs.push(`[3/5] Installing dependencies & building (${detectedStack})...`);
+    runStep("pm2", ["delete", cfg.name], { cwd: appDir, timeout: 10000 });
+
+    let pm2Args = null;
+    let pm2Env = { PORT: String(assignedPort) };
+
+    if (detectedStack === "node-backend") {
+      const pkgPath = path.join(appDir, "package.json");
+      let pkg = null;
+      if (fs.existsSync(pkgPath)) {
+        try {
+          pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        } catch {
+          // ignore
+        }
+      }
       if (pkg) {
         const npmRes = runStep("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
           cwd: appDir,
@@ -430,36 +646,29 @@ function executeDeploy(body) {
         }
         logs.push("npm install completed");
       }
-
       const entry = detectBackendEntry(appDir, cfg.entry);
-      const hasStartScript = Boolean(pkg?.scripts?.start);
-      if (!entry && !hasStartScript) {
+      const hasStart = Boolean(pkg?.scripts?.start);
+      if (!entry && !hasStart) {
         return {
           ok: false,
           status: 400,
-          error: "Could not detect entry file (server.js/index.js) or package.json start script",
+          error: "Could not detect Node.js entry file (server.js/index.js) or package.json start script",
           logs,
         };
       }
-
-      logs.push(`[3/4] Starting backend via PM2 (${entry || "npm start"}) on port ${cfg.port}...`);
-      runStep("pm2", ["delete", cfg.name], { cwd: appDir, timeout: 10000 });
-
-      const pm2Args = entry
+      pm2Args = entry
         ? ["start", entry, "--name", cfg.name, "--cwd", appDir]
         : ["start", "npm", "--name", cfg.name, "--cwd", appDir, "--", "start"];
-
-      const startRes = runStep("pm2", pm2Args, {
-        cwd: appDir,
-        env: { PORT: String(cfg.port) },
-        timeout: 20000,
-      });
-      if (!startRes.ok) {
-        return { ok: false, status: 500, error: "PM2 start failed", logs: [...logs, startRes.output] };
+    } else if (detectedStack === "node-frontend") {
+      const pkgPath = path.join(appDir, "package.json");
+      let pkg = null;
+      if (fs.existsSync(pkgPath)) {
+        try {
+          pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        } catch {
+          // ignore
+        }
       }
-      logs.push(startRes.output);
-    } else {
-      // Frontend mode
       let staticRoot = detectStaticRoot(appDir);
       if (!staticRoot && pkg?.scripts?.build) {
         const inst = runStep("npm", ["install", "--no-audit", "--no-fund"], { cwd: appDir, timeout: 180000 });
@@ -473,7 +682,6 @@ function executeDeploy(body) {
         logs.push("Frontend build completed");
         staticRoot = detectStaticRoot(appDir);
       }
-
       if (!staticRoot) {
         return {
           ok: false,
@@ -482,39 +690,126 @@ function executeDeploy(body) {
           logs,
         };
       }
-
       fs.writeFileSync(path.join(appDir, "_static_server.js"), STATIC_SERVER_TEMPLATE, "utf8");
-      logs.push(`[3/4] Serving static frontend (${staticRoot}) via PM2 on port ${cfg.port}...`);
-      runStep("pm2", ["delete", cfg.name], { cwd: appDir, timeout: 10000 });
-      const startRes = runStep("pm2", ["start", "_static_server.js", "--name", cfg.name, "--cwd", appDir], {
-        cwd: appDir,
-        env: { PORT: String(cfg.port), STATIC_ROOT: staticRoot },
-        timeout: 20000,
-      });
-      if (!startRes.ok) {
-        return { ok: false, status: 500, error: "PM2 static server start failed", logs: [...logs, startRes.output] };
+      pm2Env.STATIC_ROOT = staticRoot;
+      pm2Args = ["start", "_static_server.js", "--name", cfg.name, "--cwd", appDir];
+    } else if (detectedStack === "python") {
+      const venvDir = path.join(appDir, ".venv");
+      const venvRes = runStep("python3", ["-m", "venv", venvDir], { cwd: appDir, timeout: 60000 });
+      if (!venvRes.ok) {
+        return { ok: false, status: 500, error: "Failed to create Python venv", logs: [...logs, venvRes.output] };
       }
-      logs.push(startRes.output);
+      const pipBin = path.join(venvDir, "bin", "pip");
+      const pyBin = path.join(venvDir, "bin", "python");
+      let reqTxt = "";
+      if (fs.existsSync(path.join(appDir, "requirements.txt"))) {
+        reqTxt = fs.readFileSync(path.join(appDir, "requirements.txt"), "utf8").toLowerCase();
+        const pipRes = runStep(pipBin, ["install", "--no-cache-dir", "-r", "requirements.txt"], {
+          cwd: appDir,
+          timeout: 300000,
+        });
+        if (!pipRes.ok) {
+          return { ok: false, status: 500, error: "pip install failed", logs: [...logs, pipRes.output] };
+        }
+        logs.push("pip install -r requirements.txt completed");
+      }
+      const pyEntry = detectPythonEntry(appDir, cfg.entry);
+      if (!pyEntry) {
+        return { ok: false, status: 400, error: "No Python entry file (main.py/app.py/server.py) found", logs };
+      }
+      const isAsgi = reqTxt.includes("fastapi") || reqTxt.includes("uvicorn");
+      if (isAsgi) {
+        const mod = pyEntry.replace(/\.py$/, "").replace(/\//g, ".");
+        pm2Args = [
+          "start",
+          pyBin,
+          "--name",
+          cfg.name,
+          "--cwd",
+          appDir,
+          "--",
+          "-m",
+          "uvicorn",
+          `${mod}:app`,
+          "--host",
+          "0.0.0.0",
+          "--port",
+          String(assignedPort),
+        ];
+      } else {
+        pm2Env.FLASK_RUN_PORT = String(assignedPort);
+        pm2Args = ["start", pyBin, "--name", cfg.name, "--cwd", appDir, "--", pyEntry];
+      }
+    } else if (detectedStack === "go") {
+      const buildRes = runStep("go", ["build", "-o", "app-bin", "."], { cwd: appDir, timeout: 300000 });
+      if (!buildRes.ok) {
+        return { ok: false, status: 500, error: "go build failed", logs: [...logs, buildRes.output] };
+      }
+      logs.push("go build succeeded");
+      pm2Args = ["start", "./app-bin", "--name", cfg.name, "--cwd", appDir];
+    } else if (detectedStack === "rust") {
+      const buildRes = runStep("cargo", ["build", "--release"], { cwd: appDir, timeout: 600000 });
+      if (!buildRes.ok) {
+        return { ok: false, status: 500, error: "cargo build --release failed", logs: [...logs, buildRes.output] };
+      }
+      const binName = detectRustBinaryName(appDir);
+      if (!binName) {
+        return { ok: false, status: 500, error: "Compiled Rust binary not found in target/release", logs };
+      }
+      logs.push(`cargo build succeeded (${binName})`);
+      pm2Args = ["start", path.join("target", "release", binName), "--name", cfg.name, "--cwd", appDir];
+    } else if (detectedStack === "php") {
+      if (fs.existsSync(path.join(appDir, "composer.json")) && hasBinary("composer")) {
+        const compRes = runStep("composer", ["install", "--no-dev", "--no-interaction"], {
+          cwd: appDir,
+          timeout: 180000,
+        });
+        if (!compRes.ok) {
+          return { ok: false, status: 500, error: "composer install failed", logs: [...logs, compRes.output] };
+        }
+      }
+      const docRoot = fs.existsSync(path.join(appDir, "public", "index.php")) ? "public" : ".";
+      pm2Args = [
+        "start",
+        "php",
+        "--name",
+        cfg.name,
+        "--cwd",
+        appDir,
+        "--",
+        "-S",
+        `0.0.0.0:${assignedPort}`,
+        "-t",
+        docRoot,
+      ];
     }
+
+    logs.push(`[4/5] Starting '${cfg.name}' via PM2 on port ${assignedPort}...`);
+    const startRes = runStep("pm2", pm2Args, { cwd: appDir, env: pm2Env, timeout: 20000 });
+    if (!startRes.ok) {
+      return { ok: false, status: 500, error: "PM2 start failed", logs: [...logs, startRes.output] };
+    }
+    logs.push(startRes.output);
 
     runStep("pm2", ["save"], { timeout: 10000 });
 
     const meta = {
       name: cfg.name,
-      mode: cfg.mode,
-      port: cfg.port,
+      mode: detectedStack,
+      stack: detectedStack,
+      port: assignedPort,
       source: cfg.source,
       repo_url: cfg.source === "github" ? cfg.repoUrl : null,
       deployed_at: new Date().toISOString(),
     };
     fs.writeFileSync(path.join(appDir, ".ratel-deploy.json"), JSON.stringify(meta, null, 2), "utf8");
-    logs.push(`[4/4] Deploy complete. Local URL: http://127.0.0.1:${cfg.port}`);
+    logs.push(`[5/5] Deploy complete. Local URL: http://127.0.0.1:${assignedPort}`);
 
     return {
       ok: true,
       app: meta,
-      local_url: `http://127.0.0.1:${cfg.port}`,
-      expose_cmd: `ratel-tunnel expose ${cfg.name.replace(/-/g, "_")} ${cfg.port}`,
+      local_url: `http://127.0.0.1:${assignedPort}`,
+      expose_cmd: `ratel-tunnel expose ${cfg.name.replace(/-/g, "_")} ${assignedPort}`,
       logs,
     };
   } finally {
@@ -522,7 +817,7 @@ function executeDeploy(body) {
       fs.rmSync(stagingBase, { recursive: true, force: true });
       fs.rmSync(backupBase, { recursive: true, force: true });
     } catch {
-      // ignore cleanup errors
+      // ignore
     }
   }
 }
@@ -549,7 +844,10 @@ function deleteDeployedApp(name) {
 module.exports = {
   PROTECTED_APPS,
   RESERVED_PORTS,
+  ALLOWED_STACKS,
   validateDeployRequest,
+  allocatePort,
+  detectStack,
   listDeployedApps,
   executeDeploy,
   deleteDeployedApp,

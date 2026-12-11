@@ -7,7 +7,7 @@ const {
   parseProcNetDev,
   isAllowedService,
 } = require("../src/monitor");
-const { validateDeployRequest } = require("../src/deployer");
+const { validateDeployRequest, detectStack, allocatePort } = require("../src/deployer");
 const { createGistSync } = require("../src/gistSync");
 const { addDeployToken, readTokenStore } = require("../src/tokens");
 const redirectHandler = require("../redirect-vercel/api/index");
@@ -103,19 +103,58 @@ describe("deploy request validation", () => {
     assert.equal(r2.status, 400);
   });
 
-  it("accepts valid backend GitHub deploy request", () => {
+  it("accepts valid backend GitHub deploy request with auto port and auto stack", () => {
     const r = validateDeployRequest({
-      name: "demo-api",
-      mode: "backend",
-      port: 4500,
+      name: "doksli",
       source: "github",
-      repoUrl: "https://github.com/user/demo-api.git",
-      branch: "main",
-      subdir: "backend",
+      repoUrl: "https://github.com/user/doksli.git",
     });
     assert.equal(r.ok, true);
-    assert.equal(r.config.name, "demo-api");
-    assert.equal(r.config.port, 4500);
+    assert.equal(r.config.name, "doksli");
+    assert.equal(r.config.stack, "auto");
+    assert.equal(r.config.port, "auto");
+  });
+
+  it("auto-detects Go, Rust, Python, PHP, Node backend, and Vite frontend", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "detect-stack-"));
+    try {
+      const mk = (sub, files) => {
+        const dir = path.join(base, sub);
+        fs.mkdirSync(dir, { recursive: true });
+        for (const [k, v] of Object.entries(files)) {
+          fs.writeFileSync(path.join(dir, k), v);
+        }
+        return dir;
+      };
+      assert.equal(detectStack(mk("goapp", { "go.mod": "module x" })), "go");
+      assert.equal(detectStack(mk("rustapp", { "Cargo.toml": "[package]\nname=\"r\"" })), "rust");
+      assert.equal(detectStack(mk("pyapp", { "requirements.txt": "fastapi" })), "python");
+      assert.equal(detectStack(mk("phpapp", { "index.php": "<?php echo 1;" })), "php");
+      assert.equal(detectStack(mk("nodeapp", { "package.json": "{\"scripts\":{\"start\":\"node s.js\"}}", "s.js": "" })), "node-backend");
+      assert.equal(detectStack(mk("viteapp", { "package.json": "{\"devDependencies\":{\"vite\":\"^6.0.0\"}}", "vite.config.ts": "" })), "node-frontend");
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-allocates free ports starting at 4100 while skipping existing apps", async () => {
+    const appsDir = fs.mkdtempSync(path.join(os.tmpdir(), "alloc-port-"));
+    try {
+      fs.mkdirSync(path.join(appsDir, "existing-app"), { recursive: true });
+      fs.writeFileSync(
+        path.join(appsDir, "existing-app", ".ratel-deploy.json"),
+        JSON.stringify({ port: 4100 })
+      );
+      const reuse = await allocatePort("existing-app", "auto", appsDir);
+      assert.equal(reuse.ok, true);
+      assert.equal(reuse.port, 4100);
+
+      const fresh = await allocatePort("new-app", "auto", appsDir);
+      assert.equal(fresh.ok, true);
+      assert.ok(fresh.port >= 4101);
+    } finally {
+      fs.rmSync(appsDir, { recursive: true, force: true });
+    }
   });
 });
 
