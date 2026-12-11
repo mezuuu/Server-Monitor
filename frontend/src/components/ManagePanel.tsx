@@ -170,6 +170,31 @@ export function ManagePanel({
     }
   };
 
+  const handleExposeTunnel = async () => {
+    if (!selectedProject) return;
+    if (!token) {
+      onOpenToken();
+      return;
+    }
+    setActionBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await fetch(`/api/apps/${encodeURIComponent(selectedProject)}/expose`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as { ok?: boolean; public_url?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setActionMsg(`Public URL active: ${data.public_url}`);
+      onRefresh();
+      void loadDetail(selectedProject);
+    } catch (err) {
+      setActionMsg(`Expose failed: ${err instanceof Error ? err.message : "Error"}`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   const handleRedeploy = async () => {
     if (!selectedProject) return;
     if (!token) {
@@ -532,7 +557,14 @@ export function ManagePanel({
                         </div>
                       ) : detail?.expose_cmd ? (
                         <div className="row-btns">
-                          <span className="vc-meta-val mono">{detail.expose_cmd}</span>
+                          <button
+                            type="button"
+                            className="btn btn-live btn-sm"
+                            disabled={actionBusy}
+                            onClick={() => void handleExposeTunnel()}
+                          >
+                            {actionBusy ? "Exposing..." : "Expose Public URL"}
+                          </button>
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"

@@ -610,6 +610,57 @@ function getGitCommitInfo(dir) {
   };
 }
 
+function exposeAppTunnel(name, port, logs = []) {
+  const tunnelKey = String(name || "").replace(/-/g, "_");
+  if (!hasBinary("ratel-tunnel")) {
+    return { ok: false, publicUrl: null };
+  }
+  logs.push(`[tunnel] Exposing '${name}' (:${port}) via Cloudflare Tunnel...`);
+  const res = runStep("ratel-tunnel", ["expose", tunnelKey, String(port)], { timeout: 45000 });
+  if (!res.ok) {
+    logs.push(`[tunnel] Warning: auto-expose did not finish (${res.output})`);
+    return { ok: false, publicUrl: null };
+  }
+  const match = res.output.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+  let publicUrl = match ? match[0] : null;
+  if (!publicUrl) {
+    const tunnelFile = process.env.TUNNEL_FILE || "/sdcard/Server/TUNNEL_URLS.json";
+    try {
+      const data = JSON.parse(fs.readFileSync(tunnelFile, "utf8"));
+      publicUrl = data?.tunnels?.[tunnelKey]?.public_url || null;
+    } catch {
+      // ignore
+    }
+  }
+  if (publicUrl) {
+    logs.push(`[tunnel] Public URL live: ${publicUrl}`);
+  }
+  return { ok: Boolean(publicUrl), publicUrl };
+}
+
+function exposeExistingApp(name) {
+  const clean = String(name || "").trim().toLowerCase();
+  if (!SLUG_RE.test(clean)) {
+    return { ok: false, status: 400, error: "Invalid project name" };
+  }
+  const appsDir = getAppsDir();
+  const appDir = path.resolve(appsDir, clean);
+  if (!appDir.startsWith(path.resolve(appsDir) + path.sep) || !fs.existsSync(appDir)) {
+    return { ok: false, status: 404, error: `Project '${clean}' not found` };
+  }
+  const meta = readDeployMeta(appDir);
+  const port = meta?.port || (clean === "wa-bot" ? 7860 : clean === "server-monitor" ? 3000 : null);
+  if (!port) {
+    return { ok: false, status: 400, error: "Project has no configured port" };
+  }
+  const logs = [];
+  const res = exposeAppTunnel(clean, port, logs);
+  if (!res.publicUrl) {
+    return { ok: false, status: 500, error: "Could not obtain Cloudflare Tunnel URL", logs };
+  }
+  return { ok: true, public_url: res.publicUrl, logs };
+}
+
 function findTunnelForApp(name, port, tunnels = []) {
   const norm = String(name || "").replace(/-/g, "_");
   for (const t of tunnels) {
@@ -1194,6 +1245,7 @@ async function executeDeploy(body) {
     logs.push(startRes.output);
 
     runStep("pm2", ["save"], { timeout: 10000 });
+    const tunnelRes = exposeAppTunnel(cfg.name, assignedPort, logs);
     logs.push(`[5/5] Deploy complete. Local URL: http://127.0.0.1:${assignedPort}`);
     const meta = saveOutcomeMeta("ready", null);
 
@@ -1201,6 +1253,7 @@ async function executeDeploy(body) {
       ok: true,
       app: meta,
       local_url: `http://127.0.0.1:${assignedPort}`,
+      public_url: tunnelRes.publicUrl,
       expose_cmd: `ratel-tunnel expose ${cfg.name.replace(/-/g, "_")} ${assignedPort}`,
       logs,
     };
@@ -1228,6 +1281,9 @@ function deleteDeployedApp(name) {
     return { ok: false, status: 404, error: `App '${clean}' not found` };
   }
   runStep("pm2", ["delete", clean], { timeout: 10000 });
+  if (hasBinary("ratel-tunnel")) {
+    runStep("ratel-tunnel", ["stop", clean.replace(/-/g, "_")], { timeout: 10000 });
+  }
   runStep("pm2", ["save"], { timeout: 10000 });
   fs.rmSync(appDir, { recursive: true, force: true });
   return { ok: true, deleted: clean };
@@ -1249,6 +1305,7 @@ module.exports = {
   updateAppConfig,
   redeployApp,
   runAppAction,
+  exposeExistingApp,
   executeDeploy,
   deleteDeployedApp,
 };

@@ -491,17 +491,40 @@ export function DeployPanel({
               <strong>{result.ok ? "Deploy Succeeded" : `Deploy Failed: ${result.error}`}</strong>
               {result.local_url && <span className="mono">{result.local_url}</span>}
             </div>
-            {result.expose_cmd && (
+            {result.public_url ? (
               <div className="expose-row">
-                <span className="mono">Expose publicly: {result.expose_cmd}</span>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => void copyExposeCmd(result.expose_cmd!)}
-                >
-                  {copiedCmd ? "Copied" : "Copy Command"}
-                </button>
+                <span className="mono">{result.public_url}</span>
+                <div className="row-btns">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyExposeCmd(result.public_url!)}
+                  >
+                    {copiedCmd ? "Copied" : "Copy URL"}
+                  </button>
+                  <a
+                    href={result.public_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-live btn-sm"
+                  >
+                    Visit Live Site
+                  </a>
+                </div>
               </div>
+            ) : (
+              result.expose_cmd && (
+                <div className="expose-row">
+                  <span className="mono">Expose publicly: {result.expose_cmd}</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyExposeCmd(result.expose_cmd!)}
+                  >
+                    {copiedCmd ? "Copied" : "Copy Command"}
+                  </button>
+                </div>
+              )
             )}
             {result.logs && result.logs.length > 0 && (
               <pre className="log-output">{result.logs.join("\n")}</pre>

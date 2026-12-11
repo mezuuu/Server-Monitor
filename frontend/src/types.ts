@@ -157,6 +157,7 @@ export interface DeployResponse {
   ok: boolean;
   error?: string;
   local_url?: string;
+  public_url?: string | null;
   expose_cmd?: string;
   token_consumed?: boolean;
   logs?: string[];

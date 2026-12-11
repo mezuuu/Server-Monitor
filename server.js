@@ -15,6 +15,7 @@ const {
   updateAppConfig,
   redeployApp,
   runAppAction,
+  exposeExistingApp,
   executeDeploy,
   deleteDeployedApp,
 } = require("./src/deployer");
@@ -100,6 +101,7 @@ function createAppServer(deps = {}) {
   const updateAppConfigFn = deps.updateAppConfig || updateAppConfig;
   const redeployAppFn = deps.redeployApp || redeployApp;
   const appActionFn = deps.runAppAction || runAppAction;
+  const exposeAppFn = deps.exposeExistingApp || exposeExistingApp;
   const deployFn = deps.executeDeploy || executeDeploy;
   const deleteAppFn = deps.deleteDeployedApp || deleteDeployedApp;
   const tokenFile = deps.tokenFile;
@@ -223,6 +225,20 @@ function createAppServer(deps = {}) {
       } catch (err) {
         return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
       }
+    }
+
+    const appExposeMatch = pathname.match(/^\/api\/apps\/([^/]+)\/expose$/);
+    if (method === "POST" && appExposeMatch) {
+      const authCheck = verifyTokenRole(req, { allowDeployToken: true, tokenFile });
+      if (!authCheck.ok) {
+        return sendJson(res, authCheck.status, { error: authCheck.error });
+      }
+      const appName = decodeURIComponent(appExposeMatch[1]);
+      const result = exposeAppFn(appName);
+      if (!result.ok) {
+        return sendJson(res, result.status || 500, result);
+      }
+      return sendJson(res, 200, result);
     }
 
     if (method === "POST" && pathname === "/api/deploy") {
