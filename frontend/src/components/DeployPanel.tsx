@@ -489,8 +489,23 @@ export function DeployPanel({
           <div className={`deploy-result ${result.ok ? "res-ok" : "res-err"}`}>
             <div className="deploy-result-head">
               <strong>{result.ok ? "Deploy Succeeded" : `Deploy Failed: ${result.error}`}</strong>
-              {result.local_url && <span className="mono">{result.local_url}</span>}
+              {result.health_check ? (
+                <span className={`pill-mini ${result.health_check.ok ? "pill-ok" : "pill-core"} mono`}>
+                  {result.health_check.reachable
+                    ? `HTTP ${result.health_check.http_status} · ${result.health_check.latency_ms}ms`
+                    : "Unreachable"}
+                </span>
+              ) : (
+                result.local_url && <span className="mono">{result.local_url}</span>
+              )}
             </div>
+            {result.health_check && result.health_check.warnings.length > 0 && (
+              <div className="nd-notice-warn" style={{ marginBottom: 0 }}>
+                <div>
+                  <strong>Diagnostics:</strong> {result.health_check.warnings.join(" | ")}
+                </div>
+              </div>
+            )}
             {result.public_url ? (
               <div className="expose-row">
                 <span className="mono">{result.public_url}</span>

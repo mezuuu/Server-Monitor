@@ -108,6 +108,15 @@ export interface LogsResponse {
   error?: string;
 }
 
+export interface HealthCheckReport {
+  ok: boolean;
+  reachable: boolean;
+  http_status: number;
+  latency_ms: number;
+  warnings: string[];
+  checked_at: string;
+}
+
 export interface DeployedApp {
   name: string;
   protected: boolean;
@@ -124,6 +133,7 @@ export interface DeployedApp {
   commit_message?: string | null;
   status?: string;
   last_error?: string | null;
+  health_check?: HealthCheckReport | null;
   deployed_at: string | null;
   pm2_status: string;
   pid?: number;
@@ -160,6 +170,7 @@ export interface DeployResponse {
   public_url?: string | null;
   expose_cmd?: string;
   token_consumed?: boolean;
+  health_check?: HealthCheckReport | null;
   logs?: string[];
   app?: {
     name: string;

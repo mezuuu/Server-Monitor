@@ -1,24 +1,21 @@
 # Ratel Cell Server Monitor
 
-Lightweight real-time monitoring dashboard, service control panel, and Node.js/static app deployer for the Ratel Cell Home Server (Termux `aarch64`), paired with an auto-updating Vercel redirect front door.
+Real-time server monitoring dashboard, universal multi-stack deployer, and project management console for the Ratel Cell Home Server (Termux `aarch64`), paired with an auto-updating Vercel redirect gateway.
 
-## Features
+## Capabilities
 
-- **Real-time Telemetry:** Disk usage (`/data`, `/sdcard`), CPU load gauge, RAM usage (`/proc/meminfo`), network RX/TX rates (`/proc/net/dev`), live wave sparklines, and top PM2 processes by CPU and memory.
-- **PM2 & Tunnel Management:** Live process list, log viewer (`/api/logs/:service`), token-protected service restarts, and active Cloudflare Quick Tunnel URLs.
-- **Web Deployer (`Deploy Server` tab):** Deploy Node.js backends or static/Vite frontends to `~/apps/<name>` from a GitHub URL or uploaded folder/archive (`.zip`, `.tar.gz`), preserving `.env` and `auth_info/` on redeploy while protecting core services.
-- **Auto-Updating Vercel Redirect (`redirect-vercel/`):** Syncs changing `*.trycloudflare.com` URLs to a GitHub Gist so a fixed `*.vercel.app` link always redirects to the live dashboard.
+- **Netdata-Style Real-Time Telemetry:** Smooth speedometer gauges (`CPU Load`, `Used RAM`), ring meters (`Disk /data`, `Swap`, `Network Inbound/Outbound`), cubic-Bezier trend waves, and top PM2 processes (async 2s polling, Obsidian Dark + Aged Paper Light mode).
+- **Universal Quick Deploy (`Deploy Server` tab):** Auto-detects stack and free port (`4100+`), supports GitHub repositories (public/private, monorepo auto-subdir for BE/FE) and folder/archive upload (`.zip`, `.tar.gz`):
+  - **Node.js / TypeScript / Next.js SSR** (`npm`/`pnpm`/`yarn`, automatic TS build when `tsconfig.json` is present)
+  - **Static / Vite / SPA Frontends** (automatic `npm run build` + lightweight static server)
+  - **Python** (FastAPI/Uvicorn, Django/Gunicorn, Flask, raw scripts — automatic Termux native `apt` mapping for `torch`, `torchvision`, `numpy`, `scipy`, `pillow`, `lxml`, `cryptography`, `bcrypt`, `grpcio`, `psycopg2`, `mysqlclient`, `tesseract`)
+  - **PHP / Laravel** (automatic `composer install`, Vite asset build, `.env` + `APP_KEY`, SQLite fallback when MySQL `:3306` is offline, HTTPS reverse-proxy router shim `_ratel_php_router.php`)
+  - **Go & Rust** (on-demand Termux `golang`/`rust` installation + build + PM2 supervision)
+- **Post-Deploy Live Health Verification:** Probes `http://127.0.0.1:<port>` after startup, records HTTP status & latency, and flags mixed-content, `SQLSTATE`, `DisallowedHost`, or runtime fatal errors immediately.
+- **Auto-Tunneling & Vercel-Style Project Management (`Manage` tab):** Automatically exposes deployed apps via `ratel-tunnel`, provides Overview, Deployments history, Runtime/Build Logs, live `.env` + config Settings, Start/Stop/Restart, Redeploy, and Delete.
+- **Two-Tier Token Auth:** Permanent Root Token (`MONITOR_TOKEN`) + one-time deploy tokens managed via `termux server token` and `termux server create token`.
 
-## Project Structure
-
-- `server.js` — HTTP server on port `3000` serving API endpoints and static dashboard assets
-- `src/monitor.js` — System metrics sampler (`2.5s` ring buffer), PM2 status, and log reader
-- `src/deployer.js` — GitHub/archive/folder app deployer and PM2 lifecycle manager
-- `src/gistSync.js` — Optional background sync from `TUNNEL_URLS.json` to a GitHub Gist
-- `frontend/` — React + Vite + TypeScript dashboard (builds into `public/`)
-- `redirect-vercel/` — Minimal Vercel serverless redirect reading the synced GitHub Gist
-
-## Local Development
+## Local Development & Testing
 
 ```bash
 npm --prefix frontend install
@@ -26,20 +23,3 @@ npm run build
 npm test
 npm start
 ```
-
-## Server Configuration (`.env`)
-
-Copy `.env.example` to `.env` on the server:
-
-```env
-PORT=3000
-MONITOR_TOKEN=your-secret-admin-token
-GIST_ID=your-gist-id
-GITHUB_GIST_TOKEN=ghp_your_token_with_gist_scope
-```
-
-## Vercel Auto-Redirect Setup
-
-1. Create a GitHub Gist containing a file named `ratel-urls.json` (initial content: `{}`).
-2. Create a GitHub Personal Access Token with `gist` scope and add `GIST_ID` + `GITHUB_GIST_TOKEN` to `.env` on Ratel Cell, then run `pm2 restart server-monitor --update-env`.
-3. Import the `redirect-vercel` directory into Vercel, set environment variable `GIST_ID` (and `GITHUB_TOKEN` if the Gist is secret), and deploy.

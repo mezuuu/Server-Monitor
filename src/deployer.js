@@ -4,6 +4,7 @@ const net = require("net");
 const path = require("path");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
+const { verifyLocalHttp } = require("./healthCheck");
 
 const PROTECTED_APPS = new Set(["wa-bot", "server-monitor", "tunnel-manager"]);
 const RESERVED_PORTS = new Set([3000, 7860, 8022]);
@@ -18,12 +19,11 @@ const ALLOWED_STACKS = new Set([
   "rust",
   "php",
 ]);
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-const MAX_UPLOAD_FILES = 600;
-
 const ALLOWED_TARGETS = new Set(["auto", "backend", "frontend"]);
 const BACKEND_SUBDIR_CANDIDATES = ["backend", "server", "api", "apps/api", "apps/backend"];
 const FRONTEND_SUBDIR_CANDIDATES = ["frontend", "client", "web", "ui", "apps/web", "apps/frontend"];
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_UPLOAD_FILES = 600;
 
 const RUNTIME_PKG_MAP = {
   python: { bin: "python3", pkgs: ["python"] },
@@ -32,15 +32,21 @@ const RUNTIME_PKG_MAP = {
   php: { bin: "php", pkgs: ["php"] },
 };
 
-// Native Termux apt packages that avoid failing source builds on Android/aarch64 PyPI wheels
+// Native Termux apt packages that replace heavy C/Rust PyPI builds on Android/aarch64
 const TERMUX_PY_APT_MAP = [
   { match: /^torch([=<>!~]|$)/, apt: ["python-torch"], skipPip: true },
   { match: /^torchvision([=<>!~]|$)/, apt: ["python-torchvision"], skipPip: true },
   { match: /^torchaudio([=<>!~]|$)/, apt: ["python-torchaudio"], skipPip: true },
   { match: /^numpy([=<>!~]|$)/, apt: ["python-numpy"], skipPip: true },
+  { match: /^scipy([=<>!~]|$)/, apt: ["python-scipy"], skipPip: true },
   { match: /^(pillow|pil)([=<>!~]|$)/, apt: ["python-pillow"], skipPip: true },
+  { match: /^lxml([=<>!~]|$)/, apt: ["python-lxml"], skipPip: true },
+  { match: /^cryptography([=<>!~]|$)/, apt: ["python-cryptography"], skipPip: true },
+  { match: /^bcrypt([=<>!~]|$)/, apt: ["python-bcrypt"], skipPip: true },
+  { match: /^grpcio([=<>!~]|$)/, apt: ["python-grpcio"], skipPip: true },
   { match: /^pytesseract([=<>!~]|$)/, apt: ["tesseract"], skipPip: false },
   { match: /^psycopg2(-binary)?([=<>!~]|$)/, apt: ["postgresql", "clang"], skipPip: false },
+  { match: /^mysqlclient([=<>!~]|$)/, apt: ["mariadb", "clang"], skipPip: false },
 ];
 
 const STATIC_SERVER_TEMPLATE = `const http = require("http");
@@ -58,8 +64,10 @@ const MIME = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
+  ".woff": "font/woff",
   ".woff2": "font/woff2",
 };
 
@@ -80,12 +88,33 @@ http.createServer((req, res) => {
       return res.end("Not Found");
     }
     const ext = path.extname(target).toLowerCase();
-    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+    res.writeHead(200, {
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=300",
+    });
     res.end(data);
   });
 }).listen(PORT, "0.0.0.0", () => {
   console.log("Static server listening on http://0.0.0.0:" + PORT);
 });
+`;
+
+// Universal PHP reverse-proxy router: honors X-Forwarded-Proto from Cloudflare Tunnel
+const PHP_ROUTER_TEMPLATE = `<?php
+if (
+    (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https') ||
+    (!empty($_SERVER['HTTP_CF_VISITOR']) && strpos($_SERVER['HTTP_CF_VISITOR'], '"https"') !== false)
+) {
+    $_SERVER['HTTPS'] = 'on';
+    $_SERVER['SERVER_PORT'] = 443;
+}
+$uri = urldecode(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?? '/');
+$docRoot = $_SERVER['DOCUMENT_ROOT'] ?? __DIR__;
+$filePath = realpath($docRoot . $uri);
+if ($uri !== '/' && $filePath && strpos($filePath, realpath($docRoot)) === 0 && is_file($filePath)) {
+    return false;
+}
+require $docRoot . '/index.php';
 `;
 
 function getAppsDir() {
@@ -120,6 +149,21 @@ function isPortFree(port) {
   });
 }
 
+function isLocalPortOpen(port) {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: "127.0.0.1", port, timeout: 500 });
+    sock.once("connect", () => {
+      sock.destroy();
+      resolve(true);
+    });
+    sock.once("error", () => resolve(false));
+    sock.once("timeout", () => {
+      sock.destroy();
+      resolve(false);
+    });
+  });
+}
+
 async function allocatePort(appName, requestedPort, appsDir = getAppsDir()) {
   if (requestedPort !== null && requestedPort !== undefined && requestedPort !== "" && requestedPort !== "auto") {
     const p = parseInt(String(requestedPort), 10);
@@ -132,7 +176,6 @@ async function allocatePort(appName, requestedPort, appsDir = getAppsDir()) {
     return { ok: true, port: p };
   }
 
-  // Reuse existing port if redeploying the same app
   const existingMetaPath = path.join(appsDir, appName, ".ratel-deploy.json");
   try {
     const existing = JSON.parse(fs.readFileSync(existingMetaPath, "utf8"));
@@ -163,7 +206,7 @@ function validateDeployRequest(body) {
     return {
       ok: false,
       status: 400,
-      error: "Project name must be 2-32 lowercase letters, digits, or hyphens",
+      error: "Project name must be 2-32 lowercase letters, digits, or hyphens (e.g. my-app)",
     };
   }
   if (PROTECTED_APPS.has(name)) {
@@ -177,7 +220,7 @@ function validateDeployRequest(body) {
   const rawTarget = String(body.target || body.mode || "auto").trim().toLowerCase();
   const target = ALLOWED_TARGETS.has(rawTarget) ? rawTarget : "auto";
 
-  let stack = String(body.stack || "auto").trim().toLowerCase();
+  const stack = String(body.stack || "auto").trim().toLowerCase();
   if (!ALLOWED_STACKS.has(stack)) {
     return { ok: false, status: 400, error: `Unsupported stack '${stack}'` };
   }
@@ -221,6 +264,7 @@ function validateDeployRequest(body) {
         gitToken: String(body.gitToken || "").trim(),
         entry: String(body.entry || "").trim(),
         envText: String(body.envText || ""),
+        skipTunnel: Boolean(body.skipTunnel),
       },
     };
   }
@@ -254,6 +298,7 @@ function validateDeployRequest(body) {
       subdir: String(body.subdir || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""),
       entry: String(body.entry || "").trim(),
       envText: String(body.envText || ""),
+      skipTunnel: Boolean(body.skipTunnel),
     },
   };
 }
@@ -289,39 +334,35 @@ function hasBinary(bin) {
   }
 }
 
-function ensureRuntime(stack, logs) {
-  const spec = RUNTIME_PKG_MAP[stack];
-  if (!spec) return { ok: true };
-  if (hasBinary(spec.bin)) {
-    logs.push(`[runtime] ${spec.bin} already available on Ratel Cell`);
-    return { ok: true };
-  }
-
-  if (process.platform === "win32") {
-    return { ok: false, error: `Runtime '${spec.bin}' is not installed locally` };
-  }
-
-  logs.push(`[runtime] Installing ${spec.pkgs.join(", ")} on demand via Termux apt...`);
+function installAptPackages(pkgs, logs) {
+  if (!pkgs.length || process.platform === "win32") return { ok: true };
+  logs.push(`[runtime] Installing Termux packages: ${pkgs.join(", ")}...`);
   const upd = runStep("apt-get", ["update", "-y"], {
     env: { DEBIAN_FRONTEND: "noninteractive" },
     timeout: 180000,
   });
-  if (!upd.ok) {
-    return { ok: false, error: `apt-get update failed: ${upd.output}` };
-  }
+  if (!upd.ok) return { ok: false, error: `apt-get update failed: ${upd.output}` };
   const inst = runStep(
     "apt-get",
-    ["install", "-y", "-o", "Dpkg::Options::=--force-confold", ...spec.pkgs],
-    {
-      env: { DEBIAN_FRONTEND: "noninteractive" },
-      timeout: 600000,
-    }
+    ["install", "-y", "-o", "Dpkg::Options::=--force-confold", ...pkgs],
+    { env: { DEBIAN_FRONTEND: "noninteractive" }, timeout: 600000 }
   );
-  if (!inst.ok) {
-    return { ok: false, error: `Failed to install ${spec.pkgs.join(", ")}: ${inst.output}` };
-  }
-  logs.push(`[runtime] Installed ${spec.pkgs.join(", ")} successfully`);
+  if (!inst.ok) return { ok: false, error: `Failed to install ${pkgs.join(", ")}: ${inst.output}` };
+  logs.push(`[runtime] Installed: ${pkgs.join(", ")}`);
   return { ok: true };
+}
+
+function ensureRuntime(stack, logs) {
+  const spec = RUNTIME_PKG_MAP[stack];
+  if (!spec) return { ok: true };
+  if (hasBinary(spec.bin)) {
+    logs.push(`[runtime] ${spec.bin} already available`);
+    return { ok: true };
+  }
+  if (process.platform === "win32") {
+    return { ok: false, error: `Runtime '${spec.bin}' is not installed locally` };
+  }
+  return installAptPackages(spec.pkgs, logs);
 }
 
 function resolveTargetSubdir(sourceRoot, target = "auto", requestedSubdir = "") {
@@ -342,6 +383,7 @@ function resolveTargetSubdir(sourceRoot, target = "auto", requestedSubdir = "") 
       has("go.mod") ||
       has("Cargo.toml") ||
       has("requirements.txt") ||
+      has("manage.py") ||
       has("main.py") ||
       has("app.py");
     if (!rootLooksBackend) {
@@ -396,7 +438,9 @@ function detectStack(appDir, requestedStack = "auto", target = "auto") {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8"));
       const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-      const hasBackendDeps = Boolean(deps.express || deps.fastify || deps.koa || deps.hono || deps["@nestjs/core"]);
+      const hasBackendDeps = Boolean(
+        deps.express || deps.fastify || deps.koa || deps.hono || deps["@nestjs/core"] || deps.next
+      );
       const hasFrontendSignal = Boolean(
         deps.vite || deps["@vitejs/plugin-react"] || deps.astro || deps.svelte || has("vite.config.ts") || has("vite.config.js")
       );
@@ -488,6 +532,12 @@ function extractArchive(stagingDir, archiveName, archiveBase64) {
   }
 }
 
+function detectNodePackageManager(appDir) {
+  if (fs.existsSync(path.join(appDir, "pnpm-lock.yaml")) && hasBinary("pnpm")) return "pnpm";
+  if (fs.existsSync(path.join(appDir, "yarn.lock")) && hasBinary("yarn")) return "yarn";
+  return "npm";
+}
+
 function detectBackendEntry(appDir, requestedEntry) {
   if (requestedEntry) {
     const clean = requestedEntry.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -507,7 +557,17 @@ function detectBackendEntry(appDir, requestedEntry) {
       // ignore
     }
   }
-  for (const fallback of ["server.js", "index.js", "app.js", "src/server.js", "src/index.js"]) {
+  for (const fallback of [
+    "dist/server.js",
+    "dist/index.js",
+    "dist/main.js",
+    "build/index.js",
+    "server.js",
+    "index.js",
+    "app.js",
+    "src/server.js",
+    "src/index.js",
+  ]) {
     if (fs.existsSync(path.join(appDir, fallback))) return fallback;
   }
   return null;
@@ -532,15 +592,32 @@ function detectDjangoWsgi(appDir) {
   return null;
 }
 
+function detectGoPackageTarget(appDir) {
+  if (fs.existsSync(path.join(appDir, "main.go"))) return ".";
+  const cmdDir = path.join(appDir, "cmd");
+  if (fs.existsSync(cmdDir)) {
+    for (const ent of fs.readdirSync(cmdDir, { withFileTypes: true })) {
+      if (ent.isDirectory() && fs.existsSync(path.join(cmdDir, ent.name, "main.go"))) {
+        return `./cmd/${ent.name}`;
+      }
+    }
+  }
+  return ".";
+}
+
 function planPythonRequirements(reqContent) {
   const aptPackages = new Set();
   const pipLines = [];
   const skippedForApt = [];
+  const warnings = [];
 
   for (const rawLine of String(reqContent || "").split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const normalized = line.toLowerCase().replace(/\s+/g, "");
+    if (/^opencv-python/.test(normalized)) {
+      warnings.push(`Package '${line}' has no prebuilt Android/Termux wheel; consider Pillow/numpy on ARM Android.`);
+    }
     let skipPip = false;
     for (const rule of TERMUX_PY_APT_MAP) {
       if (rule.match.test(normalized)) {
@@ -557,6 +634,7 @@ function planPythonRequirements(reqContent) {
     aptPackages: Array.from(aptPackages),
     pipLines,
     skippedForApt,
+    warnings,
   };
 }
 
@@ -706,6 +784,7 @@ function listDeployedApps(pm2List = [], tunnels = []) {
       commit_message: meta?.commit_message || null,
       status: pm2Status === "online" ? "ready" : deployStatus,
       last_error: meta?.last_error || null,
+      health_check: meta?.health_check || null,
       deployed_at: meta?.deployed_at || null,
       pm2_status: pm2Status,
       pid: pm2Proc?.pid || 0,
@@ -737,11 +816,7 @@ function getAppDetail(name, pm2List = [], tunnels = [], includeEnv = false) {
   let envText = null;
   if (includeEnv && !PROTECTED_APPS.has(clean)) {
     const envPath = path.join(appDir, ".env");
-    if (fs.existsSync(envPath)) {
-      envText = fs.readFileSync(envPath, "utf8");
-    } else {
-      envText = "";
-    }
+    envText = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf8") : "";
   }
 
   return {
@@ -750,6 +825,7 @@ function getAppDetail(name, pm2List = [], tunnels = [], includeEnv = false) {
       ...summary,
       last_logs: Array.isArray(meta.last_logs) ? meta.last_logs : [],
       deployments: Array.isArray(meta.deployments) ? meta.deployments : [],
+      health_check: meta.health_check || null,
       env_text: envText,
       expose_cmd: summary?.port ? `ratel-tunnel expose ${clean.replace(/-/g, "_")} ${summary.port}` : null,
     },
@@ -816,7 +892,7 @@ async function updateAppConfig(name, body) {
     const cleaned = body.envText.trim();
     const envPath = path.join(appDir, ".env");
     if (cleaned) {
-      fs.writeFileSync(envPath, cleaned + "\n", "utf8");
+      fs.writeFileSync(envPath, cleaned + "\n", { encoding: "utf8", mode: 0o600 });
     } else if (fs.existsSync(envPath)) {
       fs.rmSync(envPath, { force: true });
     }
@@ -868,6 +944,7 @@ async function redeployApp(name, overrides = {}) {
     port: overrides.port ?? meta.port ?? "auto",
     entry: overrides.entry ?? meta.entry ?? "",
     gitToken: overrides.gitToken || "",
+    skipTunnel: Boolean(overrides.skipTunnel),
   });
 }
 
@@ -912,6 +989,7 @@ async function executeDeploy(body) {
   let commitInfo = { commit_hash: null, commit_message: null };
   let detectedStack = cfg.stack || "auto";
   let existingHistory = [];
+  let healthReport = null;
 
   const saveOutcomeMeta = (status, errorMsg = null) => {
     try {
@@ -925,6 +1003,7 @@ async function executeDeploy(body) {
         commit_hash: commitInfo.commit_hash,
         commit_message: commitInfo.commit_message,
         error: errorMsg,
+        http_status: healthReport?.http_status ?? null,
         created_at: new Date().toISOString(),
       };
       const deployments = [entryRecord, ...existingHistory].slice(0, 10);
@@ -943,7 +1022,8 @@ async function executeDeploy(body) {
         commit_message: commitInfo.commit_message,
         status,
         last_error: errorMsg,
-        last_logs: logs.slice(-120),
+        health_check: healthReport,
+        last_logs: logs.slice(-150),
         deployments,
         deployed_at: new Date().toISOString(),
       };
@@ -956,7 +1036,7 @@ async function executeDeploy(body) {
 
   try {
     let sourceRoot = stagingBase;
-    logs.push(`[1/5] Preparing source (${cfg.source}) for '${cfg.name}' (auto port :${assignedPort})`);
+    logs.push(`[1/6] Preparing source (${cfg.source}) for '${cfg.name}' (port :${assignedPort})`);
 
     if (cfg.source === "github") {
       let cloneUrl = cfg.repoUrl;
@@ -978,16 +1058,12 @@ async function executeDeploy(body) {
       commitInfo = getGitCommitInfo(stagingBase);
     } else if (cfg.archiveBase64) {
       const extRes = extractArchive(stagingBase, cfg.archiveName, cfg.archiveBase64);
-      if (!extRes.ok) {
-        return { ok: false, status: 400, error: extRes.error, logs };
-      }
+      if (!extRes.ok) return { ok: false, status: 400, error: extRes.error, logs };
       sourceRoot = extRes.extractedRoot;
       logs.push(`Extracted archive ${cfg.archiveName}`);
     } else {
       const writeRes = writeUploadedFiles(stagingBase, cfg.files);
-      if (!writeRes.ok) {
-        return { ok: false, status: 400, error: writeRes.error, logs };
-      }
+      if (!writeRes.ok) return { ok: false, status: 400, error: writeRes.error, logs };
       logs.push(`Uploaded ${writeRes.count} files (${Math.round(writeRes.totalBytes / 1024)} KB)`);
     }
 
@@ -1000,7 +1076,7 @@ async function executeDeploy(body) {
       logs.push(`Using directory: ${resolvedSub.autoSubdir}`);
     }
 
-    // Preserve .env, auth_info, and deployment history across redeploys
+    // Preserve .env, auth_info, SQLite db, and deployment history across redeploys
     fs.mkdirSync(appsDir, { recursive: true });
     const preserved = [];
     if (fs.existsSync(appDir)) {
@@ -1008,10 +1084,11 @@ async function executeDeploy(body) {
       if (Array.isArray(prevMeta?.deployments)) {
         existingHistory = prevMeta.deployments;
       }
-      for (const keep of [".env", "auth_info"]) {
+      for (const keep of [".env", "auth_info", "database/database.sqlite"]) {
         const p = path.join(appDir, keep);
         if (fs.existsSync(p)) {
           const b = path.join(backupBase, keep);
+          fs.mkdirSync(path.dirname(b), { recursive: true });
           if (fs.statSync(p).isDirectory()) {
             copyDirRecursive(p, b, new Set());
           } else {
@@ -1027,6 +1104,7 @@ async function executeDeploy(body) {
     for (const keep of preserved) {
       const b = path.join(backupBase, keep);
       const dest = path.join(appDir, keep);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
       if (fs.statSync(b).isDirectory()) {
         copyDirRecursive(b, dest, new Set());
       } else {
@@ -1036,12 +1114,15 @@ async function executeDeploy(body) {
     if (preserved.length) logs.push(`Preserved existing: ${preserved.join(", ")}`);
 
     if (cfg.envText.trim()) {
-      fs.writeFileSync(path.join(appDir, ".env"), cfg.envText.trim() + "\n", "utf8");
+      fs.writeFileSync(path.join(appDir, ".env"), cfg.envText.trim() + "\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
       logs.push("Updated .env file");
     }
 
     detectedStack = detectStack(appDir, cfg.stack, cfg.target);
-    logs.push(`[2/5] Target: ${cfg.target} | Detected stack: ${detectedStack}`);
+    logs.push(`[2/6] Target: ${cfg.target} | Detected stack: ${detectedStack}`);
     saveOutcomeMeta("building");
 
     const rtCheck = ensureRuntime(detectedStack, logs);
@@ -1050,11 +1131,15 @@ async function executeDeploy(body) {
       return { ok: false, status: 500, error: rtCheck.error, logs };
     }
 
-    logs.push(`[3/5] Installing dependencies & building (${detectedStack})...`);
+    logs.push(`[3/6] Installing dependencies & building (${detectedStack})...`);
     runStep("pm2", ["delete", cfg.name], { cwd: appDir, timeout: 10000 });
 
     let pm2Args = null;
-    let pm2Env = { PORT: String(assignedPort) };
+    const pm2Env = {
+      PORT: String(assignedPort),
+      HOST: "0.0.0.0",
+      TRUST_PROXY: "true",
+    };
 
     const failStep = (status, error, extraLog) => {
       if (extraLog) logs.push(extraLog);
@@ -1062,7 +1147,19 @@ async function executeDeploy(body) {
       return { ok: false, status, error, logs };
     };
 
+    const ensureEnvFromExample = () => {
+      const envPath = path.join(appDir, ".env");
+      const envExamplePath = path.join(appDir, ".env.example");
+      if (!fs.existsSync(envPath) && fs.existsSync(envExamplePath)) {
+        fs.copyFileSync(envExamplePath, envPath);
+        logs.push("Initialized .env from .env.example");
+        return true;
+      }
+      return false;
+    };
+
     if (detectedStack === "node-backend") {
+      ensureEnvFromExample();
       const pkgPath = path.join(appDir, "package.json");
       let pkg = null;
       if (fs.existsSync(pkgPath)) {
@@ -1073,21 +1170,44 @@ async function executeDeploy(body) {
         }
       }
       if (pkg) {
-        const npmRes = runStep("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
-          cwd: appDir,
-          timeout: 180000,
-        });
-        if (!npmRes.ok) return failStep(500, "npm install failed", npmRes.output);
-        logs.push("npm install completed");
+        const pm = detectNodePackageManager(appDir);
+        const needsBuild = Boolean(
+          pkg.scripts?.build &&
+            (fs.existsSync(path.join(appDir, "tsconfig.json")) || pkg.dependencies?.next || !detectBackendEntry(appDir, cfg.entry))
+        );
+        const installArgs =
+          pm === "npm"
+            ? needsBuild
+              ? ["install", "--no-audit", "--no-fund"]
+              : ["install", "--omit=dev", "--no-audit", "--no-fund"]
+            : ["install"];
+
+        const instRes = runStep(pm, installArgs, { cwd: appDir, timeout: 240000 });
+        if (!instRes.ok) return failStep(500, `${pm} install failed`, instRes.output);
+        logs.push(`${pm} install completed`);
+
+        if (needsBuild) {
+          const bldRes = runStep(pm, ["run", "build"], { cwd: appDir, timeout: 240000 });
+          if (!bldRes.ok) return failStep(500, `${pm} run build failed`, bldRes.output);
+          logs.push(`${pm} run build completed`);
+        }
       }
+
+      const isNextSsr = Boolean(pkg?.dependencies?.next && pkg?.scripts?.start);
       const entry = detectBackendEntry(appDir, cfg.entry);
       const hasStart = Boolean(pkg?.scripts?.start);
-      if (!entry && !hasStart) {
+
+      if (isNextSsr) {
+        pm2Args = ["start", "npm", "--name", cfg.name, "--cwd", appDir, "--", "run", "start", "--", "-p", String(assignedPort), "-H", "0.0.0.0"];
+      } else if (entry && !cfg.entry && pkg?.scripts?.start && fs.existsSync(path.join(appDir, "tsconfig.json"))) {
+        pm2Args = ["start", "npm", "--name", cfg.name, "--cwd", appDir, "--", "start"];
+      } else if (entry) {
+        pm2Args = ["start", entry, "--name", cfg.name, "--cwd", appDir];
+      } else if (hasStart) {
+        pm2Args = ["start", "npm", "--name", cfg.name, "--cwd", appDir, "--", "start"];
+      } else {
         return failStep(400, "Could not detect Node.js entry file (server.js/index.js) or package.json start script");
       }
-      pm2Args = entry
-        ? ["start", entry, "--name", cfg.name, "--cwd", appDir]
-        : ["start", "npm", "--name", cfg.name, "--cwd", appDir, "--", "start"];
     } else if (detectedStack === "node-frontend") {
       const pkgPath = path.join(appDir, "package.json");
       let pkg = null;
@@ -1100,9 +1220,13 @@ async function executeDeploy(body) {
       }
       let staticRoot = detectStaticRoot(appDir);
       if (!staticRoot && pkg?.scripts?.build) {
-        const inst = runStep("npm", ["install", "--no-audit", "--no-fund"], { cwd: appDir, timeout: 180000 });
-        if (!inst.ok) return failStep(500, "Frontend npm install failed", inst.output);
-        const bld = runStep("npm", ["run", "build"], { cwd: appDir, timeout: 180000 });
+        const pm = detectNodePackageManager(appDir);
+        const inst = runStep(pm, pm === "npm" ? ["install", "--no-audit", "--no-fund"] : ["install"], {
+          cwd: appDir,
+          timeout: 240000,
+        });
+        if (!inst.ok) return failStep(500, `Frontend ${pm} install failed`, inst.output);
+        const bld = runStep(pm, ["run", "build"], { cwd: appDir, timeout: 240000 });
         if (!bld.ok) return failStep(500, "Frontend build failed", bld.output);
         logs.push("Frontend build completed");
         staticRoot = detectStaticRoot(appDir);
@@ -1114,28 +1238,20 @@ async function executeDeploy(body) {
       pm2Env.STATIC_ROOT = staticRoot;
       pm2Args = ["start", "_static_server.js", "--name", cfg.name, "--cwd", appDir];
     } else if (detectedStack === "python") {
+      ensureEnvFromExample();
       const venvDir = path.join(appDir, ".venv");
       let reqTxt = "";
-      let pyPlan = { aptPackages: [], pipLines: [], skippedForApt: [] };
+      let pyPlan = { aptPackages: [], pipLines: [], skippedForApt: [], warnings: [] };
 
       if (fs.existsSync(path.join(appDir, "requirements.txt"))) {
         reqTxt = fs.readFileSync(path.join(appDir, "requirements.txt"), "utf8");
         pyPlan = planPythonRequirements(reqTxt);
+        for (const w of pyPlan.warnings) logs.push(`[warning] ${w}`);
         if (pyPlan.aptPackages.length > 0 && process.platform !== "win32") {
-          logs.push(`[runtime] Installing Termux native packages: ${pyPlan.aptPackages.join(", ")}...`);
-          const upd = runStep("apt-get", ["update", "-y"], {
-            env: { DEBIAN_FRONTEND: "noninteractive" },
-            timeout: 180000,
-          });
-          if (!upd.ok) return failStep(500, `apt-get update failed: ${upd.output}`);
-          const aptRes = runStep(
-            "apt-get",
-            ["install", "-y", "-o", "Dpkg::Options::=--force-confold", ...pyPlan.aptPackages],
-            { env: { DEBIAN_FRONTEND: "noninteractive" }, timeout: 600000 }
-          );
-          if (!aptRes.ok) return failStep(500, `Failed to install Termux Python packages: ${aptRes.output}`);
+          const aptRes = installAptPackages(pyPlan.aptPackages, logs);
+          if (!aptRes.ok) return failStep(500, aptRes.error);
           if (pyPlan.skippedForApt.length > 0) {
-            logs.push(`[runtime] Using Termux apt wheels for: ${pyPlan.skippedForApt.join(", ")}`);
+            logs.push(`[runtime] Using Termux native packages for: ${pyPlan.skippedForApt.join(", ")}`);
           }
         }
       }
@@ -1154,7 +1270,7 @@ async function executeDeploy(body) {
         fs.writeFileSync(filteredReqPath, pyPlan.pipLines.join("\n") + "\n", "utf8");
         const pipRes = runStep(pipBin, ["install", "--no-cache-dir", "-r", filteredReqPath], {
           cwd: appDir,
-          timeout: 300000,
+          timeout: 360000,
         });
         if (!pipRes.ok) return failStep(500, "pip install failed", pipRes.output);
         logs.push("pip install completed");
@@ -1164,7 +1280,15 @@ async function executeDeploy(body) {
       const pyEntry = detectPythonEntry(appDir, cfg.entry);
       const reqLower = reqTxt.toLowerCase();
 
+      pm2Env.PYTHONUNBUFFERED = "1";
+      pm2Env.ALLOWED_HOSTS = "*";
+
       if (djangoWsgi && !cfg.entry) {
+        if (!reqLower.includes("gunicorn")) {
+          runStep(pipBin, ["install", "--no-cache-dir", "gunicorn"], { cwd: appDir, timeout: 120000 });
+        }
+        runStep(pyBin, ["manage.py", "migrate", "--noinput"], { cwd: appDir, env: pm2Env, timeout: 60000 });
+        runStep(pyBin, ["manage.py", "collectstatic", "--noinput"], { cwd: appDir, env: pm2Env, timeout: 60000 });
         pm2Args = [
           "start",
           pyBin,
@@ -1180,6 +1304,9 @@ async function executeDeploy(body) {
           `0.0.0.0:${assignedPort}`,
         ];
       } else if (pyEntry && (reqLower.includes("fastapi") || reqLower.includes("uvicorn"))) {
+        if (!reqLower.includes("uvicorn")) {
+          runStep(pipBin, ["install", "--no-cache-dir", "uvicorn"], { cwd: appDir, timeout: 120000 });
+        }
         const mod = pyEntry.replace(/\.py$/, "").replace(/\//g, ".");
         pm2Args = [
           "start",
@@ -1204,11 +1331,15 @@ async function executeDeploy(body) {
         return failStep(400, "No Python entry file (main.py/app.py/manage.py) found");
       }
     } else if (detectedStack === "go") {
-      const buildRes = runStep("go", ["build", "-o", "app-bin", "."], { cwd: appDir, timeout: 300000 });
+      ensureEnvFromExample();
+      runStep("go", ["mod", "tidy"], { cwd: appDir, timeout: 120000 });
+      const goTarget = detectGoPackageTarget(appDir);
+      const buildRes = runStep("go", ["build", "-o", "app-bin", goTarget], { cwd: appDir, timeout: 300000 });
       if (!buildRes.ok) return failStep(500, "go build failed", buildRes.output);
-      logs.push("go build succeeded");
+      logs.push(`go build succeeded (${goTarget})`);
       pm2Args = ["start", "./app-bin", "--name", cfg.name, "--cwd", appDir];
     } else if (detectedStack === "rust") {
+      ensureEnvFromExample();
       const buildRes = runStep("cargo", ["build", "--release"], { cwd: appDir, timeout: 600000 });
       if (!buildRes.ok) return failStep(500, "cargo build --release failed", buildRes.output);
       const binName = detectRustBinaryName(appDir);
@@ -1218,33 +1349,28 @@ async function executeDeploy(body) {
     } else if (detectedStack === "php") {
       if (fs.existsSync(path.join(appDir, "composer.json"))) {
         if (!hasBinary("composer") && process.platform !== "win32") {
-          logs.push("[runtime] Installing composer via Termux apt...");
-          const upd = runStep("apt-get", ["update", "-y"], {
-            env: { DEBIAN_FRONTEND: "noninteractive" },
-            timeout: 180000,
-          });
-          if (!upd.ok) return failStep(500, `apt-get update failed: ${upd.output}`);
-          const compPkg = runStep(
-            "apt-get",
-            ["install", "-y", "-o", "Dpkg::Options::=--force-confold", "composer"],
-            { env: { DEBIAN_FRONTEND: "noninteractive" }, timeout: 300000 }
-          );
-          if (!compPkg.ok) return failStep(500, `Failed to install composer: ${compPkg.output}`);
+          const compPkg = installAptPackages(["composer"], logs);
+          if (!compPkg.ok) return failStep(500, compPkg.error);
         }
         if (hasBinary("composer")) {
-          const compRes = runStep(
+          let compRes = runStep(
             "composer",
             ["install", "--no-dev", "--no-interaction", "--prefer-dist"],
             { cwd: appDir, timeout: 300000 }
           );
           if (!compRes.ok) {
-            return failStep(500, "composer install failed", compRes.output);
+            logs.push("[php] Retrying composer install with --ignore-platform-reqs...");
+            compRes = runStep(
+              "composer",
+              ["install", "--no-dev", "--no-interaction", "--prefer-dist", "--ignore-platform-reqs"],
+              { cwd: appDir, timeout: 300000 }
+            );
           }
+          if (!compRes.ok) return failStep(500, "composer install failed", compRes.output);
           logs.push("composer install completed");
         }
       }
 
-      // Build frontend assets (e.g. Laravel Vite) if package.json has a build script
       const phpPkgPath = path.join(appDir, "package.json");
       if (fs.existsSync(phpPkgPath)) {
         try {
@@ -1264,14 +1390,8 @@ async function executeDeploy(body) {
         }
       }
 
-      // Initialize Laravel .env, APP_KEY, and SQLite fallback when MySQL is not configured
       const envPath = path.join(appDir, ".env");
-      const envExamplePath = path.join(appDir, ".env.example");
-      const createdFromExample = !fs.existsSync(envPath) && fs.existsSync(envExamplePath);
-      if (createdFromExample) {
-        fs.copyFileSync(envExamplePath, envPath);
-        logs.push("Created .env from .env.example");
-      }
+      const createdFromExample = ensureEnvFromExample();
       if (fs.existsSync(path.join(appDir, "artisan"))) {
         if (fs.existsSync(envPath)) {
           let envContent = fs.readFileSync(envPath, "utf8");
@@ -1287,7 +1407,8 @@ async function executeDeploy(body) {
           }
           if (createdFromExample && !cfg.envText.trim()) {
             let changed = false;
-            if (/^DB_CONNECTION=mysql\b/m.test(envContent)) {
+            const mysqlUp = await isLocalPortOpen(3306);
+            if (/^DB_CONNECTION=mysql\b/m.test(envContent) && !mysqlUp) {
               const dbDir = path.join(appDir, "database");
               fs.mkdirSync(dbDir, { recursive: true });
               const sqliteFile = path.join(dbDir, "database.sqlite");
@@ -1296,7 +1417,7 @@ async function executeDeploy(body) {
                 .replace(/^DB_CONNECTION=mysql\b/m, "DB_CONNECTION=sqlite")
                 .replace(/^DB_DATABASE=.*$/m, "# DB_DATABASE=sqlite");
               changed = true;
-              logs.push("Configured SQLite database fallback for Laravel");
+              logs.push("Configured SQLite database fallback (MySQL :3306 not running)");
             }
             if (!/^ASSET_URL=/m.test(envContent)) {
               envContent = envContent.trimEnd() + "\nASSET_URL=/\n";
@@ -1315,6 +1436,8 @@ async function executeDeploy(body) {
       }
 
       const docRoot = fs.existsSync(path.join(appDir, "public", "index.php")) ? "public" : ".";
+      const routerFile = path.join(appDir, "_ratel_php_router.php");
+      fs.writeFileSync(routerFile, PHP_ROUTER_TEMPLATE, "utf8");
       pm2Args = [
         "start",
         "php",
@@ -1323,26 +1446,52 @@ async function executeDeploy(body) {
         "--cwd",
         appDir,
         "--",
+        "-d",
+        "display_errors=0",
+        "-d",
+        "error_reporting=24575",
         "-S",
         `0.0.0.0:${assignedPort}`,
         "-t",
         docRoot,
+        routerFile,
       ];
     }
 
-    logs.push(`[4/5] Starting '${cfg.name}' via PM2 on port ${assignedPort}...`);
+    logs.push(`[4/6] Starting '${cfg.name}' via PM2 on port ${assignedPort}...`);
     const startRes = runStep("pm2", pm2Args, { cwd: appDir, env: pm2Env, timeout: 20000 });
     if (!startRes.ok) return failStep(500, "PM2 start failed", startRes.output);
     logs.push(startRes.output);
-
     runStep("pm2", ["save"], { timeout: 10000 });
-    const tunnelRes = exposeAppTunnel(cfg.name, assignedPort, logs);
-    logs.push(`[5/5] Deploy complete. Local URL: http://127.0.0.1:${assignedPort}`);
-    const meta = saveOutcomeMeta("ready", null);
+
+    logs.push(`[5/6] Verifying live HTTP health on http://127.0.0.1:${assignedPort}...`);
+    healthReport = await verifyLocalHttp(assignedPort, { maxAttempts: 16, intervalMs: 600 });
+    if (healthReport.reachable) {
+      logs.push(
+        `[health] HTTP ${healthReport.http_status} in ${healthReport.latency_ms}ms` +
+          (healthReport.warnings.length ? ` (warnings: ${healthReport.warnings.join("; ")})` : " (healthy)")
+      );
+    } else {
+      const errTail = runStep("pm2", ["logs", cfg.name, "--lines", "20", "--nostream"], { timeout: 5000 });
+      logs.push(`[health] Warning: ${healthReport.warnings.join("; ")}`);
+      if (errTail.output) logs.push(errTail.output);
+    }
+
+    const tunnelRes = cfg.skipTunnel
+      ? { ok: false, publicUrl: null }
+      : exposeAppTunnel(cfg.name, assignedPort, logs);
+
+    const finalStatus = healthReport.reachable && healthReport.http_status < 500 ? "ready" : "degraded";
+    logs.push(`[6/6] Deploy complete (${finalStatus}). Local URL: http://127.0.0.1:${assignedPort}`);
+    const meta = saveOutcomeMeta(
+      finalStatus,
+      healthReport.warnings.length ? healthReport.warnings.join("; ") : null
+    );
 
     return {
       ok: true,
       app: meta,
+      health_check: healthReport,
       local_url: `http://127.0.0.1:${assignedPort}`,
       public_url: tunnelRes.publicUrl,
       expose_cmd: `ratel-tunnel expose ${cfg.name.replace(/-/g, "_")} ${assignedPort}`,
@@ -1389,6 +1538,7 @@ module.exports = {
   resolveTargetSubdir,
   planPythonRequirements,
   detectDjangoWsgi,
+  detectGoPackageTarget,
   allocatePort,
   detectStack,
   listDeployedApps,

@@ -580,8 +580,13 @@ export function ManagePanel({
 
                     <div className="vc-meta-row-2">
                       <div className="vc-meta-block">
-                        <span className="vc-meta-k">Status</span>
-                        <div className="vc-meta-val">{effectiveStatus}</div>
+                        <span className="vc-meta-k">Status &amp; Health</span>
+                        <div className="vc-meta-val mono">
+                          {effectiveStatus}
+                          {proj.health_check?.reachable
+                            ? ` (HTTP ${proj.health_check.http_status}, ${proj.health_check.latency_ms}ms)`
+                            : ""}
+                        </div>
                       </div>
                       <div className="vc-meta-block">
                         <span className="vc-meta-k">Last Deployed</span>

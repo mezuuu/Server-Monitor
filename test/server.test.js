@@ -12,11 +12,14 @@ const {
   resolveTargetSubdir,
   planPythonRequirements,
   detectDjangoWsgi,
+  detectGoPackageTarget,
   detectStack,
   allocatePort,
   updateAppConfig,
   getAppDetail,
 } = require("../src/deployer");
+const { inspectResponseBody, verifyLocalHttp } = require("../src/healthCheck");
+const http = require("node:http");
 const { createGistSync } = require("../src/gistSync");
 const { addDeployToken, readTokenStore } = require("../src/tokens");
 const redirectHandler = require("../redirect-vercel/api/index");
@@ -469,5 +472,61 @@ describe("project manage detail and settings", () => {
       else process.env.APPS_DIR = prevAppsDir;
       fs.rmSync(tmpApps, { recursive: true, force: true });
     }
+  });
+});
+
+describe("universal buildpack diagnostics & healthCheck", () => {
+  it("detects mixed content, SQLSTATE, PHP fatal errors, and Django DisallowedHost", () => {
+    const w1 = inspectResponseBody(200, '<link href="http://demo.trycloudflare.com/app.css">');
+    assert.ok(w1.some((w) => /Mixed-content/i.test(w)));
+
+    const w2 = inspectResponseBody(500, "SQLSTATE[HY000] [2002] Connection refused");
+    assert.ok(w2.some((w) => /SQLSTATE/i.test(w)));
+    assert.ok(w2.some((w) => /HTTP 500/i.test(w)));
+
+    const w3 = inspectResponseBody(200, "Fatal error: Uncaught Error: Failed opening required");
+    assert.ok(w3.some((w) => /fatal error/i.test(w)));
+
+    const w4 = inspectResponseBody(400, "DisallowedHost at /");
+    assert.ok(w4.some((w) => /DisallowedHost/i.test(w)));
+
+    const ok = inspectResponseBody(200, "<html><head><link href='/app.css'></head><body>OK</body></html>");
+    assert.deepEqual(ok, []);
+  });
+
+  it("verifies live HTTP server health and measures latency", async () => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<h1>Healthy</h1>");
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const { port } = srv.address();
+    try {
+      const report = await verifyLocalHttp(port, { maxAttempts: 3, intervalMs: 50 });
+      assert.equal(report.ok, true);
+      assert.equal(report.reachable, true);
+      assert.equal(report.http_status, 200);
+      assert.deepEqual(report.warnings, []);
+    } finally {
+      srv.close();
+    }
+  });
+
+  it("detects Go cmd/ entrypoint and extended Termux Python packages", () => {
+    const goDir = fs.mkdtempSync(path.join(os.tmpdir(), "go-cmd-"));
+    try {
+      fs.mkdirSync(path.join(goDir, "cmd", "api"), { recursive: true });
+      fs.writeFileSync(path.join(goDir, "cmd", "api", "main.go"), "package main");
+      assert.equal(detectGoPackageTarget(goDir), "./cmd/api");
+    } finally {
+      fs.rmSync(goDir, { recursive: true, force: true });
+    }
+
+    const plan = planPythonRequirements("cryptography>=42\nscipy\nlxml\nbcrypt\nopencv-python-headless==4.13\n");
+    assert.ok(plan.aptPackages.includes("python-cryptography"));
+    assert.ok(plan.aptPackages.includes("python-scipy"));
+    assert.ok(plan.aptPackages.includes("python-lxml"));
+    assert.ok(plan.aptPackages.includes("python-bcrypt"));
+    assert.equal(plan.warnings.length, 1);
   });
 });
