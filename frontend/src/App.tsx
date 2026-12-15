@@ -6,7 +6,7 @@ import { ManagePanel } from "./components/ManagePanel";
 import { TokensPanel } from "./components/TokensPanel";
 import { SecretInput } from "./components/SecretInput";
 
-const POLL_MS = 2000;
+const POLL_MS = 500;
 const TOKEN_KEY = "ratel_monitor_token";
 const THEME_KEY = "ratel_monitor_theme";
 const DEFAULT_SERVICES = [
@@ -400,7 +400,7 @@ export default function App() {
               onClick={handleTogglePause}
             >
               <span className="stream-dot" aria-hidden="true" />
-              {paused ? "Paused" : "Live 2s"}
+              {paused ? "Paused" : "Live 0.5s"}
             </button>
             <span className="nd-time-window mono" aria-live="polite">
               {paused ? "Updates paused" : lastSynced}
