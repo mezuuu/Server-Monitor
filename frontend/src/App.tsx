@@ -5,6 +5,8 @@ import { DeployPanel } from "./components/DeployPanel";
 import { ManagePanel } from "./components/ManagePanel";
 import { TokensPanel } from "./components/TokensPanel";
 import { SecretInput } from "./components/SecretInput";
+import { ThemeSwitch } from "./components/ThemeSwitch";
+import { SkyBackdrop } from "./components/SkyBackdrop";
 
 const POLL_MS = 500;
 const TOKEN_KEY = "ratel_monitor_token";
@@ -394,7 +396,9 @@ export default function App() {
       : "bat-ok";
 
   return (
-    <div className="app-shell">
+    <>
+      <SkyBackdrop theme={theme} />
+      <div className="app-shell">
       <header className="nd-topbar">
         <div className="container nd-topbar-inner">
           <div className="nd-brand">
@@ -477,14 +481,10 @@ export default function App() {
                 : "Monitor Token"}
             </button>
 
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              aria-label="Switch color theme"
-              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            >
-              {theme === "dark" ? "Paper" : "Dark"}
-            </button>
+            <ThemeSwitch
+              theme={theme}
+              onToggle={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            />
           </div>
         </div>
 
@@ -1066,6 +1066,7 @@ export default function App() {
           /health JSON
         </a>
       </footer>
-    </div>
+      </div>
+    </>
   );
 }

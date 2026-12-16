@@ -1,43 +1,43 @@
-/* Nocturnal Drafting Desk (Anti-Slop Dark Telemetry Theme) */
+/* Night Mode — Starry Indigo Sky & Warm-Lit Houses (Default) */
 :root {
-  --bg: #141210;
+  --bg: #181948;
   --bg-pattern: none;
-  --surface: #1c1916;
-  --surface-alt: #25211c;
-  --border: #363028;
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
-  --card-inset: inset 0 1px 0 rgba(255, 245, 230, 0.03);
-  --ink: #ede6d8;
-  --ink-muted: #a89d8c;
-  --track: #2b2620;
-  --guide: rgba(214, 198, 173, 0.12);
-  --tick: rgba(214, 198, 173, 0.28);
-  --tick-major: rgba(237, 230, 216, 0.56);
-  --needle: #ede6d8;
-  --needle-hub: #8c6d3f;
-  --needle-pin: #141210;
+  --surface: #202258;
+  --surface-alt: #2b2e6f;
+  --border: #4a4d96;
+  --card-shadow: 0 2px 8px rgba(10, 11, 34, 0.42);
+  --card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --ink: #f4f5fc;
+  --ink-muted: #b8bce0;
+  --track: #2d3072;
+  --guide: rgba(184, 188, 224, 0.14);
+  --tick: rgba(184, 188, 224, 0.34);
+  --tick-major: rgba(244, 245, 252, 0.65);
+  --needle: #f3f4f8;
+  --needle-hub: #f5b82e;
+  --needle-pin: #181948;
 
-  /* Intentional 2-core + 1-accent instrument palette (Warm Brass, Verdigris Teal, Terracotta) */
-  --gauge-cpu: #d99b38;
-  --gauge-ram: #c9b458;
-  --gauge-disk: #4ea898;
-  --gauge-swap: #d46a4c;
-  --gauge-in: #4ea898;
-  --gauge-out: #d46a4c;
-  --bar-1: #d99b38;
-  --bar-2: #4ea898;
-  --bar-3: #c9b458;
-  --bar-4: #d46a4c;
+  /* Night Mode instrument accents (Moonlight Blue, House-Lamp Amber, Aurora Emerald, Twilight Copper) */
+  --gauge-cpu: #7bcbf4;
+  --gauge-ram: #f5b82e;
+  --gauge-disk: #5eead4;
+  --gauge-swap: #f87171;
+  --gauge-in: #7bcbf4;
+  --gauge-out: #fb923c;
+  --bar-1: #7bcbf4;
+  --bar-2: #5eead4;
+  --bar-3: #f5b82e;
+  --bar-4: #a78bfa;
 
-  --live: #3f8f5c;
-  --live-ink: #0c1a11;
-  --accent: #d99b38;
-  --warn-bg: #302310;
-  --warn-ink: #ebb454;
-  --err-bg: #331715;
-  --err-ink: #f08a7e;
-  --ok-bg: #14291c;
-  --ok-ink: #74d493;
+  --live: #34d399;
+  --live-ink: #072217;
+  --accent: #f5b82e;
+  --warn-bg: #3b2d12;
+  --warn-ink: #fcd34d;
+  --err-bg: #3f1822;
+  --err-ink: #fda4af;
+  --ok-bg: #11352a;
+  --ok-ink: #6ee7b7;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -45,49 +45,46 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-/* Aged Paper / Archival Parchment Light Theme ("Kertas Usang") */
+/* Day Mode — Sunlit Cerulean Sky & Fluffy Clouds */
 [data-theme="light"] {
-  --bg: #eae0cc;
-  --bg-pattern:
-    radial-gradient(ellipse at 20% 0%, rgba(255, 249, 236, 0.55) 0%, transparent 55%),
-    radial-gradient(ellipse at 85% 100%, rgba(168, 142, 102, 0.2) 0%, transparent 60%),
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.042'/%3E%3C/svg%3E");
-  --surface: #f6efe2;
-  --surface-alt: #e6dac4;
-  --border: #cbb99b;
-  --card-shadow: 0 1px 3px rgba(59, 44, 24, 0.08), 0 4px 12px rgba(84, 63, 35, 0.04);
-  --card-inset: inset 0 1px 0 rgba(255, 252, 244, 0.8);
-  --ink: #2b2318;
-  --ink-muted: #5b4d3b;
-  --track: #dcd0b8;
-  --guide: rgba(91, 77, 59, 0.16);
-  --tick: rgba(91, 77, 59, 0.34);
-  --tick-major: rgba(43, 35, 24, 0.65);
-  --needle: #2b2318;
-  --needle-hub: #8c6226;
-  --needle-pin: #f6efe2;
+  --bg: #7acdf5;
+  --bg-pattern: none;
+  --surface: #ffffff;
+  --surface-alt: #ecf7fe;
+  --border: #9fd4f1;
+  --card-shadow: 0 2px 10px rgba(22, 74, 118, 0.1), 0 1px 2px rgba(22, 74, 118, 0.06);
+  --card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --ink: #162a42;
+  --ink-muted: #426382;
+  --track: #d4ecfa;
+  --guide: rgba(22, 42, 66, 0.12);
+  --tick: rgba(22, 42, 66, 0.28);
+  --tick-major: rgba(22, 42, 66, 0.62);
+  --needle: #162a42;
+  --needle-hub: #eab308;
+  --needle-pin: #ffffff;
 
-  /* Vintage drafting-ink & oxidized-metal instrument accents (Aged Paper) */
-  --gauge-cpu: #2a527a;
-  --gauge-ram: #a66d14;
-  --gauge-disk: #2e6b6b;
-  --gauge-swap: #9e3b2b;
-  --gauge-in: #2a527a;
-  --gauge-out: #b45309;
-  --bar-1: #2a527a;
-  --bar-2: #2e6b6b;
-  --bar-3: #a66d14;
-  --bar-4: #8c3f2b;
+  /* Day Sky instrument accents (Cerulean, Sun Gold, Horizon Teal, Sunset Coral) */
+  --gauge-cpu: #1d74b8;
+  --gauge-ram: #d99b08;
+  --gauge-disk: #0d9488;
+  --gauge-swap: #dc2626;
+  --gauge-in: #0284c7;
+  --gauge-out: #ea580c;
+  --bar-1: #1d74b8;
+  --bar-2: #0d9488;
+  --bar-3: #d99b08;
+  --bar-4: #4f46e5;
 
-  --live: #2c5e3b;
-  --live-ink: #faf6ee;
-  --accent: #2a527a;
-  --warn-bg: #efe0b9;
-  --warn-ink: #6e450b;
-  --err-bg: #f1d4cc;
-  --err-ink: #7f2318;
-  --ok-bg: #d9e7d6;
-  --ok-ink: #1f4d2c;
+  --live: #15803d;
+  --live-ink: #ffffff;
+  --accent: #1d74b8;
+  --warn-bg: #fef3c7;
+  --warn-ink: #92400e;
+  --err-bg: #fee2e2;
+  --err-ink: #991b1b;
+  --ok-bg: #dcfce7;
+  --ok-ink: #166534;
 }
 
 *,
@@ -2108,6 +2105,103 @@ input:disabled {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Fixed Scenic Sky & Night Townscape Backdrop */
+.sky-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.sky-backdrop-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.app-shell {
+  position: relative;
+  z-index: 1;
+  min-height: 100vh;
+}
+
+/* Tactile Day / Night Sky Theme Switch (matches reference) */
+.sky-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 3px 10px 3px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.sky-switch:hover {
+  border-color: var(--accent);
+}
+
+.sky-switch-track {
+  position: relative;
+  width: 62px;
+  height: 28px;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+  flex-shrink: 0;
+  display: block;
+}
+
+.sky-switch-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.sky-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  display: block;
+}
+
+.sky-switch.is-night .sky-switch-thumb {
+  transform: translateX(34px);
+}
+
+.sky-thumb-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.sky-switch-label {
+  white-space: nowrap;
+}
+
+/* Ensure footer remains readable above the horizon scenery */
+.nd-footer {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 16px;
+  margin-bottom: 56px;
 }
 
 @media (min-width: 640px) {
