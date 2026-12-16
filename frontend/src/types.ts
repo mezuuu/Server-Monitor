@@ -54,6 +54,13 @@ export interface HistoryPoint {
   net_out_kbps: number;
 }
 
+export interface BatteryStats {
+  percentage: number;
+  status: string;
+  plugged: string;
+  temperature: number | null;
+}
+
 export interface OverviewResponse {
   status: string;
   device: string;
@@ -82,6 +89,7 @@ export interface OverviewResponse {
     swap_pct?: number;
   };
   network?: NetworkStats;
+  battery?: BatteryStats | null;
   history?: HistoryPoint[];
   disk: DiskStats | null;
   disks?: {

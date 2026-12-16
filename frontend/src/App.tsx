@@ -379,6 +379,20 @@ export default function App() {
 
   const tunnels = overview?.tunnels || [];
 
+  const bat = overview?.battery;
+  const batPct = bat?.percentage ?? null;
+  const batCharging = Boolean(
+    bat && (bat.status === "CHARGING" || (bat.plugged && bat.plugged !== "UNPLUGGED"))
+  );
+  const batClass =
+    batPct === null
+      ? "bat-unknown"
+      : batPct <= 20 && !batCharging
+      ? "bat-low"
+      : batCharging
+      ? "bat-charging"
+      : "bat-ok";
+
   return (
     <div className="app-shell">
       <header className="nd-topbar">
@@ -395,12 +409,28 @@ export default function App() {
           <div className="nd-controls-center">
             <button
               type="button"
-              className={`btn-stream ${paused ? "stream-paused" : "stream-live"}`}
+              className={`btn-battery ${batClass}`}
               aria-pressed={!paused}
+              title={
+                bat
+                  ? `Battery ${bat.percentage}% (${bat.status}${bat.temperature !== null ? `, ${bat.temperature}°C` : ""}) — Click to ${paused ? "resume" : "pause"} updates`
+                  : `Click to ${paused ? "resume" : "pause"} updates`
+              }
               onClick={handleTogglePause}
             >
-              <span className="stream-dot" aria-hidden="true" />
-              {paused ? "Paused" : "Live 0.5s"}
+              <span className="bat-icon" aria-hidden="true">
+                <span
+                  className="bat-fill"
+                  style={{ width: `${Math.max(8, Math.min(100, batPct ?? 50))}%` }}
+                />
+              </span>
+              <span className="mono">
+                {paused
+                  ? "Paused"
+                  : batPct !== null
+                  ? `${batCharging ? "⚡ " : ""}${batPct}%${bat?.temperature !== null && bat?.temperature !== undefined ? ` · ${bat.temperature}°C` : ""}`
+                  : "Battery N/A"}
+              </span>
             </button>
             <span className="nd-time-window mono" aria-live="polite">
               {paused ? "Updates paused" : lastSynced}

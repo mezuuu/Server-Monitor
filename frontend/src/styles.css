@@ -2039,6 +2039,71 @@ input:disabled {
   font-size: 0.78rem;
 }
 
+/* Real-time phone battery indicator in topbar */
+.btn-battery {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-battery.bat-ok {
+  border-color: var(--ok-ink);
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+}
+
+.btn-battery.bat-charging {
+  border-color: var(--accent);
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+.btn-battery.bat-low {
+  border-color: var(--err-ink);
+  background: var(--err-bg);
+  color: var(--err-ink);
+}
+
+.bat-icon {
+  position: relative;
+  width: 22px;
+  height: 11px;
+  border: 1.5px solid currentColor;
+  border-radius: 2.5px;
+  padding: 1.5px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.bat-icon::after {
+  content: "";
+  position: absolute;
+  right: -3.5px;
+  top: 2.5px;
+  width: 2px;
+  height: 4px;
+  border-radius: 0 1px 1px 0;
+  background: currentColor;
+}
+
+.bat-fill {
+  display: block;
+  height: 100%;
+  border-radius: 1px;
+  background: currentColor;
+  transition: width 0.3s ease;
+}
+
 @media (min-width: 640px) {
   .nd-host-strip {
     grid-template-columns: repeat(2, 1fr);

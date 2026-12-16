@@ -299,12 +299,67 @@ function recordSample() {
   }
 }
 
+let cachedBattery = null;
+let batteryInterval = null;
+let batteryInFlight = false;
+
+function refreshBatteryAsync() {
+  if (batteryInFlight || process.platform === "win32") return;
+  batteryInFlight = true;
+  execFile("termux-battery-status", [], { timeout: 2500, encoding: "utf8" }, (err, stdout) => {
+    batteryInFlight = false;
+    if (!err && stdout) {
+      try {
+        const d = JSON.parse(stdout);
+        if (typeof d.percentage === "number") {
+          cachedBattery = {
+            percentage: d.percentage,
+            status: String(d.status || "UNKNOWN"),
+            plugged: String(d.plugged || "UNPLUGGED"),
+            temperature: typeof d.temperature === "number" ? Number(d.temperature.toFixed(1)) : null,
+          };
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    try {
+      const cap = parseInt(fs.readFileSync("/sys/class/power_supply/battery/capacity", "utf8").trim(), 10);
+      if (Number.isFinite(cap)) {
+        let status = "UNKNOWN";
+        let temp = null;
+        try {
+          status = fs.readFileSync("/sys/class/power_supply/battery/status", "utf8").trim().toUpperCase();
+        } catch {
+          // ignore
+        }
+        try {
+          const rawTemp = parseInt(fs.readFileSync("/sys/class/power_supply/battery/temp", "utf8").trim(), 10);
+          if (Number.isFinite(rawTemp)) temp = Number((rawTemp / 10).toFixed(1));
+        } catch {
+          // ignore
+        }
+        cachedBattery = {
+          percentage: cap,
+          status,
+          plugged: status === "CHARGING" || status === "FULL" ? "PLUGGED" : "UNPLUGGED",
+          temperature: temp,
+        };
+      }
+    } catch {
+      // ignore if sysfs battery is blocked
+    }
+  });
+}
+
 function startSampler(intervalMs = 2000) {
   if (samplerInterval) return;
   getCpuCores();
   recordSample();
   refreshPm2Async();
   refreshDisksAsync();
+  refreshBatteryAsync();
 
   samplerInterval = setInterval(recordSample, intervalMs);
   samplerInterval.unref();
@@ -314,6 +369,9 @@ function startSampler(intervalMs = 2000) {
 
   diskInterval = setInterval(refreshDisksAsync, 10000);
   diskInterval.unref();
+
+  batteryInterval = setInterval(refreshBatteryAsync, 5000);
+  batteryInterval.unref();
 }
 
 function stopSampler() {
@@ -328,6 +386,10 @@ function stopSampler() {
   if (diskInterval) {
     clearInterval(diskInterval);
     diskInterval = null;
+  }
+  if (batteryInterval) {
+    clearInterval(batteryInterval);
+    batteryInterval = null;
   }
 }
 
@@ -420,6 +482,7 @@ function collectOverview(deps = {}) {
     },
     memory: memDetailed,
     network: net,
+    battery: deps.battery ?? cachedBattery,
     history: historyBuffer.slice(-HISTORY_LIMIT),
     disks: {
       data: health.disk,
