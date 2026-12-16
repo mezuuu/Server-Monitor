@@ -1,43 +1,43 @@
-/* Precision Dark Telemetry Console (Default) */
+/* Nocturnal Drafting Desk (Anti-Slop Dark Telemetry Theme) */
 :root {
-  --bg: #0b0e13;
+  --bg: #141210;
   --bg-pattern: none;
-  --surface: #12161e;
-  --surface-alt: #191f2a;
-  --border: #222a38;
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.03);
-  --ink: #eef2f8;
-  --ink-muted: #93a1b7;
-  --track: #232b38;
-  --guide: rgba(148, 163, 184, 0.14);
-  --tick: rgba(148, 163, 184, 0.3);
-  --tick-major: rgba(203, 213, 225, 0.58);
-  --needle: #e2e8f0;
-  --needle-hub: #64748b;
-  --needle-pin: #0b0e13;
+  --surface: #1c1916;
+  --surface-alt: #25211c;
+  --border: #363028;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --card-inset: inset 0 1px 0 rgba(255, 245, 230, 0.03);
+  --ink: #ede6d8;
+  --ink-muted: #a89d8c;
+  --track: #2b2620;
+  --guide: rgba(214, 198, 173, 0.12);
+  --tick: rgba(214, 198, 173, 0.28);
+  --tick-major: rgba(237, 230, 216, 0.56);
+  --needle: #ede6d8;
+  --needle-hub: #8c6d3f;
+  --needle-pin: #141210;
 
-  /* Telemetry instrument accents (Dark) */
-  --gauge-cpu: #3b82f6;
-  --gauge-ram: #c8d61c;
-  --gauge-disk: #38bdf8;
-  --gauge-swap: #f43f5e;
-  --gauge-in: #38bdf8;
-  --gauge-out: #f97316;
-  --bar-1: #3b82f6;
-  --bar-2: #14b8a6;
-  --bar-3: #f59e0b;
-  --bar-4: #a855f7;
+  /* Intentional 2-core + 1-accent instrument palette (Warm Brass, Verdigris Teal, Terracotta) */
+  --gauge-cpu: #d99b38;
+  --gauge-ram: #c9b458;
+  --gauge-disk: #4ea898;
+  --gauge-swap: #d46a4c;
+  --gauge-in: #4ea898;
+  --gauge-out: #d46a4c;
+  --bar-1: #d99b38;
+  --bar-2: #4ea898;
+  --bar-3: #c9b458;
+  --bar-4: #d46a4c;
 
-  --live: #16a34a;
-  --live-ink: #03190b;
-  --accent: #3b82f6;
-  --warn-bg: #362308;
-  --warn-ink: #fcd34d;
-  --err-bg: #3a1218;
-  --err-ink: #fca5a5;
-  --ok-bg: #0c2c1b;
-  --ok-ink: #4ade80;
+  --live: #3f8f5c;
+  --live-ink: #0c1a11;
+  --accent: #d99b38;
+  --warn-bg: #302310;
+  --warn-ink: #ebb454;
+  --err-bg: #331715;
+  --err-ink: #f08a7e;
+  --ok-bg: #14291c;
+  --ok-ink: #74d493;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -2102,6 +2102,12 @@ input:disabled {
   border-radius: 1px;
   background: currentColor;
   transition: width 0.3s ease;
+}
+
+.bat-readout {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 @media (min-width: 640px) {

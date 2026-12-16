@@ -424,11 +424,22 @@ export default function App() {
                   style={{ width: `${Math.max(8, Math.min(100, batPct ?? 50))}%` }}
                 />
               </span>
-              <span className="mono">
+              <span className="mono bat-readout">
+                {!paused && batCharging && (
+                  <svg
+                    width="11"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+                  </svg>
+                )}
                 {paused
                   ? "Paused"
                   : batPct !== null
-                  ? `${batCharging ? "⚡ " : ""}${batPct}%${bat?.temperature !== null && bat?.temperature !== undefined ? ` · ${bat.temperature}°C` : ""}`
+                  ? `${batPct}%${bat?.temperature !== null && bat?.temperature !== undefined ? ` · ${bat.temperature}°C` : ""}`
                   : "Battery N/A"}
               </span>
             </button>
