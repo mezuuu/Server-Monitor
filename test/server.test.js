@@ -8,12 +8,16 @@ const {
   isAllowedService,
 } = require("../src/monitor");
 const {
+  PHP_ROUTER_TEMPLATE,
   validateDeployRequest,
+  timestampLogEntries,
   resolveTargetSubdir,
   planPythonRequirements,
   detectDjangoWsgi,
   detectGoPackageTarget,
   detectStack,
+  isWordPressProject,
+  ensureWpConfig,
   allocatePort,
   updateAppConfig,
   getAppDetail,
@@ -94,6 +98,16 @@ describe("monitor parsers", () => {
 });
 
 describe("deploy request validation", () => {
+  it("adds a UTC timestamp to each deployment log line", () => {
+    const timestamp = new Date("2026-12-19T00:00:00.000Z");
+    const entries = timestampLogEntries(["Preparing source\nInstalling dependencies\n"], timestamp);
+
+    assert.deepEqual(entries, [
+      "[2026-12-19T00:00:00.000Z] Preparing source",
+      "[2026-12-19T00:00:00.000Z] Installing dependencies",
+    ]);
+  });
+
   it("blocks protected system apps and reserved ports", () => {
     const r1 = validateDeployRequest({
       name: "server-monitor",
@@ -431,7 +445,7 @@ describe("root vs one-time deploy tokens", () => {
       assert.equal(store[0].used, true);
       assert.equal(store[0].used_for, "app-one");
     } finally {
-      fs.rmSync(tmpTokens, { force: true });
+      fs.rmSync(tmpTokens, { recursive: true, force: true });
     }
   });
 });
@@ -855,7 +869,83 @@ describe("universal buildpack diagnostics & healthCheck", () => {
       if (prevAppsDir === undefined) delete process.env.APPS_DIR;
       else process.env.APPS_DIR = prevAppsDir;
       fs.rmSync(tmpApps, { recursive: true, force: true });
-      fs.rmSync(tmpTokens, { force: true });
+      fs.rmSync(tmpTokens, { recursive: true, force: true });
     }
+  });
+});
+
+describe("WordPress auto-deploy support", () => {
+  it("detects WordPress projects accurately within php stack", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ratel-wp-detect-"));
+    try {
+      const wpDir = path.join(tmpRoot, "wp-site");
+      fs.mkdirSync(path.join(wpDir, "wp-includes"), { recursive: true });
+      fs.writeFileSync(path.join(wpDir, "index.php"), "<?php // wp", "utf8");
+      fs.writeFileSync(path.join(wpDir, "wp-login.php"), "<?php // login", "utf8");
+      fs.writeFileSync(path.join(wpDir, "wp-includes", "version.php"), "<?php $wp_version = '6.7';", "utf8");
+
+      const plainPhp = path.join(tmpRoot, "plain-php");
+      fs.mkdirSync(plainPhp, { recursive: true });
+      fs.writeFileSync(path.join(plainPhp, "index.php"), "<?php echo 'hi';", "utf8");
+
+      assert.equal(detectStack(wpDir), "php");
+      assert.equal(isWordPressProject(wpDir), true);
+      assert.equal(isWordPressProject(plainPhp), false);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("generates wp-config.php from sample with DB creds, salts, and HTTPS proxy block idempotently", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ratel-wp-cfg-"));
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, "wp-config-sample.php"),
+        `<?php
+define( 'DB_NAME', 'database_name_here' );
+define( 'DB_USER', 'username_here' );
+define( 'DB_PASSWORD', 'password_here' );
+define( 'DB_HOST', 'localhost' );
+define( 'AUTH_KEY', 'put your unique phrase here' );
+define( 'SECURE_AUTH_KEY', 'put your unique phrase here' );
+/* That's all, stop editing! Happy publishing. */
+require_once ABSPATH . 'wp-settings.php';
+`,
+        "utf8"
+      );
+
+      const logs = [];
+      const res1 = ensureWpConfig(
+        tmpDir,
+        { dbName: "wp_myblog", dbUser: "wp_myblog", dbPassword: "secret_pw_123", dbHost: "127.0.0.1", reuseExisting: false },
+        logs
+      );
+      assert.equal(res1.ok, true);
+      assert.equal(res1.created, true);
+
+      const cfg = fs.readFileSync(path.join(tmpDir, "wp-config.php"), "utf8");
+      assert.ok(cfg.includes("'wp_myblog'"));
+      assert.ok(cfg.includes("'secret_pw_123'"));
+      assert.ok(cfg.includes("'127.0.0.1'"));
+      assert.ok(!cfg.includes("put your unique phrase here"));
+      assert.ok(cfg.includes("ratel-wp-proxy-config"));
+      assert.ok(cfg.includes("HTTP_X_FORWARDED_PROTO"));
+      assert.ok(cfg.includes("WP_HOME"));
+      assert.ok(cfg.includes("FS_METHOD"));
+
+      // Second run should be idempotent and not duplicate proxy block
+      const res2 = ensureWpConfig(tmpDir, { dbName: "wp_myblog", dbUser: "wp_myblog", dbPassword: "secret_pw_123", reuseExisting: true }, logs);
+      assert.equal(res2.created, false);
+      const cfg2 = fs.readFileSync(path.join(tmpDir, "wp-config.php"), "utf8");
+      assert.equal(cfg2.split("ratel-wp-proxy-config").length - 1, 1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("PHP_ROUTER_TEMPLATE handles directory index redirects for /wp-admin and X-Forwarded-Proto", () => {
+    assert.ok(PHP_ROUTER_TEMPLATE.includes("HTTP_X_FORWARDED_PROTO"));
+    assert.ok(PHP_ROUTER_TEMPLATE.includes("is_dir($filePath)"));
+    assert.ok(PHP_ROUTER_TEMPLATE.includes("index.php"));
   });
 });

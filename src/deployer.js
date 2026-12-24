@@ -3,7 +3,7 @@ const os = require("os");
 const net = require("net");
 const path = require("path");
 const crypto = require("crypto");
-const { execFileSync } = require("child_process");
+const { execFileSync, spawn } = require("child_process");
 const { verifyLocalHttp, probeAppPreview } = require("./healthCheck");
 
 const PROTECTED_APPS = new Set(["server-monitor", "tunnel-manager"]);
@@ -40,6 +40,25 @@ const BLOCKED_CMD_BINS = new Set([
   "eval",
   "exec",
 ]);
+
+function timestampLogEntries(entries, timestamp = new Date()) {
+  const isoTimestamp = timestamp.toISOString();
+  return entries.flatMap((entry) => {
+    const lines = String(entry ?? "").split(/\r?\n/);
+    if (lines[lines.length - 1] === "") lines.pop();
+    return lines.map((line) => `[${isoTimestamp}] ${line}`);
+  });
+}
+
+class TimestampedLogBuffer extends Array {
+  push(...entries) {
+    return super.push(...timestampLogEntries(entries));
+  }
+
+  static get [Symbol.species]() {
+    return Array;
+  }
+}
 
 function parseSafeCommand(rawCmd) {
   const raw = String(rawCmd || "").trim();
@@ -203,9 +222,20 @@ if (
 }
 $uri = urldecode(parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?? '/');
 $docRoot = $_SERVER['DOCUMENT_ROOT'] ?? __DIR__;
+$realDocRoot = realpath($docRoot);
 $filePath = realpath($docRoot . $uri);
-if ($uri !== '/' && $filePath && strpos($filePath, realpath($docRoot)) === 0 && is_file($filePath)) {
-    return false;
+if ($uri !== '/' && $filePath && $realDocRoot && strpos($filePath, $realDocRoot) === 0) {
+    if (is_file($filePath)) {
+        return false;
+    }
+    if (is_dir($filePath) && is_file($filePath . '/index.php')) {
+        if (substr($uri, -1) !== '/') {
+            $qs = !empty($_SERVER['QUERY_STRING']) ? '?' . $_SERVER['QUERY_STRING'] : '';
+            header('Location: ' . $uri . '/' . $qs, true, 301);
+            exit;
+        }
+        return false;
+    }
 }
 require $docRoot . '/index.php';
 `;
@@ -486,6 +516,241 @@ function ensureRuntime(stack, logs) {
     return { ok: false, error: `Runtime '${spec.bin}' is not installed locally` };
   }
   return installAptPackages(spec.pkgs, logs);
+}
+
+function isWordPressProject(appDir) {
+  if (!appDir || !fs.existsSync(appDir)) return false;
+  const hasLogin = fs.existsSync(path.join(appDir, "wp-login.php"));
+  if (!hasLogin) return false;
+  return (
+    fs.existsSync(path.join(appDir, "wp-includes", "version.php")) ||
+    fs.existsSync(path.join(appDir, "wp-config-sample.php")) ||
+    fs.existsSync(path.join(appDir, "wp-config.php"))
+  );
+}
+
+function parseWpConfigCreds(wpConfigContent) {
+  const extract = (key) => {
+    const m = wpConfigContent.match(
+      new RegExp(`define\\(\\s*['"]${key}['"]\\s*,\\s*['"]([^'"]*)['"]\\s*\\)`)
+    );
+    return m ? m[1] : "";
+  };
+  return {
+    dbName: extract("DB_NAME"),
+    dbUser: extract("DB_USER"),
+    dbPassword: extract("DB_PASSWORD"),
+    dbHost: extract("DB_HOST"),
+  };
+}
+
+async function ensureTermuxMariaDb(logs) {
+  if (await isLocalPortOpen(3306)) {
+    logs.push("[wordpress] MariaDB/MySQL already listening on :3306");
+    return { ok: true };
+  }
+  if (process.platform === "win32") {
+    return { ok: false, error: "MariaDB :3306 is not running locally" };
+  }
+  if (!hasBinary("mariadbd") && !hasBinary("mysqld")) {
+    const pkgRes = installAptPackages(["mariadb"], logs);
+    if (!pkgRes.ok) return pkgRes;
+  }
+  const prefix = process.env.PREFIX || "/data/data/com.termux/files/usr";
+  const dataDir = path.join(prefix, "var", "lib", "mysql");
+  if (!fs.existsSync(path.join(dataDir, "mysql"))) {
+    const initBin = hasBinary("mariadb-install-db") ? "mariadb-install-db" : "mysql_install_db";
+    logs.push("[wordpress] Initializing MariaDB data directory...");
+    const initRes = runStep(initBin, [`--datadir=${dataDir}`], { timeout: 120000 });
+    if (!initRes.ok) {
+      return { ok: false, error: `MariaDB init failed: ${initRes.output}` };
+    }
+  }
+  const daemonBin = hasBinary("mariadbd-safe")
+    ? "mariadbd-safe"
+    : hasBinary("mariadbd")
+      ? "mariadbd"
+      : "mysqld_safe";
+  logs.push(`[wordpress] Starting MariaDB daemon (${daemonBin}) on 127.0.0.1:3306...`);
+  try {
+    const child = spawn(daemonBin, [`--datadir=${dataDir}`, "--bind-address=127.0.0.1", "--port=3306"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+  } catch (err) {
+    return { ok: false, error: `Failed to start MariaDB: ${err.message}` };
+  }
+  for (let i = 0; i < 30; i += 1) {
+    if (await isLocalPortOpen(3306)) {
+      logs.push("[wordpress] MariaDB is ready on :3306");
+      return { ok: true };
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return { ok: false, error: "MariaDB did not open port 3306 within 15s" };
+}
+
+function provisionWordPressDatabase(appName, appDir, logs) {
+  const wpConfigPath = path.join(appDir, "wp-config.php");
+  const slug = String(appName || "wordpress")
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "_")
+    .slice(0, 32);
+  let dbName = `wp_${slug}`;
+  let dbUser = `wp_${slug.slice(0, 24)}`;
+  let dbPassword = crypto.randomBytes(18).toString("base64url");
+  let reuseExisting = false;
+
+  if (fs.existsSync(wpConfigPath)) {
+    const existing = parseWpConfigCreds(fs.readFileSync(wpConfigPath, "utf8"));
+    if (
+      existing.dbName &&
+      existing.dbName !== "database_name_here" &&
+      existing.dbUser &&
+      existing.dbUser !== "username_here" &&
+      existing.dbPassword &&
+      existing.dbPassword !== "password_here"
+    ) {
+      dbName = existing.dbName.replace(/[^a-zA-Z0-9_]/g, "_");
+      dbUser = existing.dbUser.replace(/[^a-zA-Z0-9_]/g, "_");
+      dbPassword = existing.dbPassword;
+      reuseExisting = true;
+    }
+  }
+
+  const clientBin = hasBinary("mariadb") ? "mariadb" : hasBinary("mysql") ? "mysql" : "";
+  if (clientBin && process.platform !== "win32") {
+    const safeSqlPass = dbPassword.replace(/['\\]/g, "");
+    const sql = [
+      `CREATE DATABASE IF NOT EXISTS \`${dbName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
+      `CREATE USER IF NOT EXISTS '${dbUser}'@'127.0.0.1' IDENTIFIED BY '${safeSqlPass}';`,
+      `CREATE USER IF NOT EXISTS '${dbUser}'@'localhost' IDENTIFIED BY '${safeSqlPass}';`,
+      `GRANT ALL PRIVILEGES ON \`${dbName}\`.* TO '${dbUser}'@'127.0.0.1';`,
+      `GRANT ALL PRIVILEGES ON \`${dbName}\`.* TO '${dbUser}'@'localhost';`,
+      "FLUSH PRIVILEGES;",
+    ].join("\n");
+
+    let provisioned = false;
+    for (const args of [["-u", "root"], []]) {
+      try {
+        execFileSync(clientBin, args, {
+          input: sql,
+          encoding: "utf8",
+          timeout: 15000,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        provisioned = true;
+        break;
+      } catch {
+        // try next auth method
+      }
+    }
+    if (provisioned) {
+      logs.push(`[wordpress] Database '${dbName}' and user '${dbUser}' provisioned`);
+    } else {
+      logs.push(`[wordpress] Could not auto-provision DB via ${clientBin}; configure via wp-config or setup wizard if needed`);
+    }
+  }
+
+  return { dbName, dbUser, dbPassword, dbHost: "127.0.0.1", reuseExisting };
+}
+
+function buildDefaultWpConfigTemplate() {
+  return `<?php
+define( 'DB_NAME', 'database_name_here' );
+define( 'DB_USER', 'username_here' );
+define( 'DB_PASSWORD', 'password_here' );
+define( 'DB_HOST', '127.0.0.1' );
+define( 'DB_CHARSET', 'utf8mb4' );
+define( 'DB_COLLATE', '' );
+
+define( 'AUTH_KEY',         'put your unique phrase here' );
+define( 'SECURE_AUTH_KEY',  'put your unique phrase here' );
+define( 'LOGGED_IN_KEY',    'put your unique phrase here' );
+define( 'NONCE_KEY',        'put your unique phrase here' );
+define( 'AUTH_SALT',        'put your unique phrase here' );
+define( 'SECURE_AUTH_SALT', 'put your unique phrase here' );
+define( 'LOGGED_IN_SALT',   'put your unique phrase here' );
+define( 'NONCE_SALT',       'put your unique phrase here' );
+
+$table_prefix = 'wp_';
+
+if ( ! defined( 'WP_DEBUG' ) ) {
+\tdefine( 'WP_DEBUG', false );
+}
+
+/* That's all, stop editing! Happy publishing. */
+if ( ! defined( 'ABSPATH' ) ) {
+\tdefine( 'ABSPATH', __DIR__ . '/' );
+}
+require_once ABSPATH . 'wp-settings.php';
+`;
+}
+
+function ensureWpConfig(appDir, dbCreds, logs = []) {
+  const wpConfigPath = path.join(appDir, "wp-config.php");
+  const samplePath = path.join(appDir, "wp-config-sample.php");
+  let content = "";
+  let created = false;
+
+  if (fs.existsSync(wpConfigPath)) {
+    content = fs.readFileSync(wpConfigPath, "utf8");
+  } else {
+    created = true;
+    content = fs.existsSync(samplePath)
+      ? fs.readFileSync(samplePath, "utf8")
+      : buildDefaultWpConfigTemplate();
+  }
+
+  if (dbCreds && !dbCreds.reuseExisting) {
+    content = content
+      .replace(/(['"]DB_NAME['"]\s*,\s*['"])database_name_here(['"])/, `$1${dbCreds.dbName}$2`)
+      .replace(/(['"]DB_USER['"]\s*,\s*['"])username_here(['"])/, `$1${dbCreds.dbUser}$2`)
+      .replace(/(['"]DB_PASSWORD['"]\s*,\s*['"])password_here(['"])/, `$1${dbCreds.dbPassword}$2`)
+      .replace(/(['"]DB_HOST['"]\s*,\s*['"])localhost(['"])/, `$1${dbCreds.dbHost || "127.0.0.1"}$2`);
+  }
+
+  while (content.includes("'put your unique phrase here'") || content.includes('"put your unique phrase here"')) {
+    const salt = crypto.randomBytes(32).toString("hex");
+    content = content.replace(/(['"])put your unique phrase here\1/, `'${salt}'`);
+  }
+
+  if (!content.includes("ratel-wp-proxy-config")) {
+    const proxyBlock = [
+      "// ratel-wp-proxy-config",
+      "if (",
+      "    (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https') ||",
+      "    (!empty($_SERVER['HTTP_CF_VISITOR']) && strpos($_SERVER['HTTP_CF_VISITOR'], '\"https\"') !== false)",
+      ") {",
+      "    $_SERVER['HTTPS'] = 'on';",
+      "}",
+      "if (!empty($_SERVER['HTTP_HOST'])) {",
+      "    $ratelScheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';",
+      "    if (!defined('WP_HOME')) define('WP_HOME', $ratelScheme . '://' . $_SERVER['HTTP_HOST']);",
+      "    if (!defined('WP_SITEURL')) define('WP_SITEURL', $ratelScheme . '://' . $_SERVER['HTTP_HOST']);",
+      "}",
+      "if (!defined('FS_METHOD')) define('FS_METHOD', 'direct');",
+      "",
+    ].join("\n");
+
+    const marker = "/* That's all, stop editing!";
+    const reqMarker = "require_once ABSPATH . 'wp-settings.php';";
+    if (content.includes(marker)) {
+      content = content.replace(marker, `${proxyBlock}${marker}`);
+    } else if (content.includes(reqMarker)) {
+      content = content.replace(reqMarker, `${proxyBlock}${reqMarker}`);
+    } else {
+      content = content.trimEnd() + "\n" + proxyBlock;
+    }
+    logs.push("[wordpress] Injected Cloudflare HTTPS + dynamic host config into wp-config.php");
+  }
+
+  fs.writeFileSync(wpConfigPath, content, "utf8");
+  if (created) {
+    logs.push("[wordpress] Generated wp-config.php with database credentials and security salts");
+  }
+  return { ok: true, created, path: wpConfigPath };
 }
 
 function resolveTargetSubdir(sourceRoot, target = "auto", requestedSubdir = "") {
@@ -854,7 +1119,7 @@ function exposeExistingApp(name) {
   if (!port) {
     return { ok: false, status: 400, error: "Project has no configured port" };
   }
-  const logs = [];
+  const logs = new TimestampedLogBuffer();
   const res = exposeAppTunnel(clean, port, logs);
   if (!res.publicUrl) {
     return { ok: false, status: 500, error: "Could not obtain Cloudflare Tunnel URL", logs };
@@ -1199,7 +1464,7 @@ async function executeDeploy(body) {
   if (!portAlloc.ok) return portAlloc;
   const assignedPort = portAlloc.port;
 
-  const logs = [];
+  const logs = new TimestampedLogBuffer();
   const stagingBase = fs.mkdtempSync(path.join(os.tmpdir(), `ratel-deploy-${cfg.name}-`));
   const backupBase = fs.mkdtempSync(path.join(os.tmpdir(), `ratel-backup-${cfg.name}-`));
 
@@ -1308,7 +1573,7 @@ async function executeDeploy(body) {
       if (Array.isArray(prevMeta?.deployments)) {
         existingHistory = prevMeta.deployments;
       }
-      for (const keep of [".env", "auth_info", "database/database.sqlite"]) {
+      for (const keep of [".env", "auth_info", "database/database.sqlite", "wp-content", "wp-config.php"]) {
         const p = path.join(appDir, keep);
         if (fs.existsSync(p)) {
           const b = path.join(backupBase, keep);
@@ -1656,7 +1921,14 @@ async function executeDeploy(body) {
 
       const envPath = path.join(appDir, ".env");
       const createdFromExample = ensureEnvFromExample();
-      if (fs.existsSync(path.join(appDir, "artisan"))) {
+      const isWp = isWordPressProject(appDir);
+      if (isWp) {
+        logs.push("[wordpress] Detected WordPress application");
+        const dbReady = await ensureTermuxMariaDb(logs);
+        if (!dbReady.ok) return failStep(500, dbReady.error);
+        const dbCreds = provisionWordPressDatabase(cfg.name, appDir, logs);
+        ensureWpConfig(appDir, dbCreds, logs);
+      } else if (fs.existsSync(path.join(appDir, "artisan"))) {
         if (fs.existsSync(envPath)) {
           let envContent = fs.readFileSync(envPath, "utf8");
           if (/^APP_KEY=\s*$/m.test(envContent)) {
@@ -1732,6 +2004,10 @@ async function executeDeploy(body) {
         routerFile,
       ];
     }
+
+    const appArgsSeparator = pm2Args.indexOf("--");
+    if (appArgsSeparator === -1) pm2Args.push("--time");
+    else pm2Args.splice(appArgsSeparator, 0, "--time");
 
     logs.push(`[4/6] Starting '${cfg.name}' via PM2 on port ${assignedPort}...`);
     const startRes = runStep("pm2", pm2Args, { cwd: appDir, env: pm2Env, timeout: 20000 });
@@ -1811,11 +2087,15 @@ module.exports = {
   RESERVED_PORTS,
   ALLOWED_STACKS,
   ALLOWED_TARGETS,
+  PHP_ROUTER_TEMPLATE,
   validateDeployRequest,
+  timestampLogEntries,
   resolveTargetSubdir,
   planPythonRequirements,
   detectDjangoWsgi,
   detectGoPackageTarget,
+  isWordPressProject,
+  ensureWpConfig,
   allocatePort,
   detectStack,
   listDeployedApps,
